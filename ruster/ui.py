@@ -431,7 +431,9 @@ def view_header(self,context):
     action(view_controls,'view3d.view_persportho',text='',depress=space.region_3d.view_perspective=='PERSP')
     view_controls.prop(space.overlay,'show_overlays',text='',icon=I['overlay'],toggle=True)
     view_controls.prop(context.scene,'ruster_show_volumes',text='',icon=I['volume'],toggle=True)
-    layout.prop(space.shading,'type',text='',expand=True)
+    shading=layout.row(align=True)
+    shading.prop(space.shading,'type',text='',expand=True)
+    shading.popover(panel='VIEW3D_PT_shading',text='')
 
 
 def context_menu(self,context):

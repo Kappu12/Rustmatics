@@ -32,6 +32,9 @@ def checked(cls, name):
 for cls in (ui.RUSTER_MT_object, layout.RUSTER_MT_layout, layout.RUSTER_MT_symmetry,
             layout.RUSTER_PT_composition_checks, protection.RUSTER_MT_commands):checked(cls, cls.__name__)
 checked(layout.RUSTER_OT_layout, 'layout_dialog')
+shading_panels = {'VIEW3D_PT_shading', 'VIEW3D_PT_shading_lighting',
+                  'VIEW3D_PT_shading_color', 'VIEW3D_PT_shading_options'}
+for panel in shading_panels:checked(getattr(bpy.types, panel), panel)
 ruster.register()
 bpy.context.window_manager.keyconfigs.update()
 state = {'stage': 0}
@@ -115,6 +118,18 @@ def tick():
                 assert len(scene.prefab_roots()) == 2, 'Delete must remove selected copies immediately'
                 bpy.ops.ed.undo()
             elif stage == 24:assert len(scene.prefab_roots()) == 5
+            elif stage == 25:
+                # The last control in the viewport header is the native shading arrow.
+                header = next(r for r in area.regions if r.type == 'HEADER')
+                x = header.x + header.width - round(header.height * .7)
+                y = header.y + header.height // 2
+                window.event_simulate(type='MOUSEMOVE', value='NOTHING', x=x, y=y)
+                key('LEFTMOUSE')
+            elif stage == 26:
+                assert shading_panels <= draws, shading_panels - draws
+                assert area.spaces.active.shading.type == 'SOLID'
+                assert area.spaces.active.shading.color_type == 'TEXTURE'
+                key('ESC')
             else:
                 assert {'RUSTER_MT_layout','RUSTER_MT_symmetry','RUSTER_MT_commands'} <= draws
                 print('Native Blender duplicate, cancel, undo, F3 search, F9 and menus passed', flush=True)
