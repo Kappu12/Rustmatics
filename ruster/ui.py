@@ -43,7 +43,8 @@ class RUSTER_PT_start(bpy.types.Panel):
         wrapped(layout,context,context.scene.ruster.title,icon='prefab')
         from .quitting import save_status
         layout.label(text=save_status(),icon=I['save'])
-        layout.label(text=f'{len(scene.prefab_roots()):,} prefab placements')
+        from .loading import cached_model_summary
+        layout.label(text=f'{sum(cached_model_summary().values()):,} prefab placements')
         layout.menu('RUSTER_MT_add',text='Add Rust Prefab · Shift+A',icon=I['prefab'])
         row=layout.row(align=True)
         action(row,'ruster.save',text='Save');action(row,'ruster.prefab_export',text='Export Prefab…')
@@ -121,7 +122,8 @@ class RUSTER_PT_map(MapPanel,bpy.types.Panel):
         wrapped(layout,context,state.title,icon='world')
         row=layout.row()
         row.label(text=f'{state.map_size:,} m')
-        row.label(text=f'{len(scene.prefab_roots()):,} prefabs',icon=I['prefab'])
+        from .loading import cached_model_summary
+        row.label(text=f'{sum(cached_model_summary().values()):,} prefabs',icon=I['prefab'])
         layout.label(text='F3: Rustmatics Commands',icon=I['info'])
         layout.separator()
         action(layout,'ruster.save')

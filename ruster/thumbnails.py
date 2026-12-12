@@ -37,8 +37,11 @@ def request(uid):
 
 def converted(uid):
     key = str(uid)
-    _checked.discard(key)
-    request(key)
+    # Imports can contain thousands of types that were never displayed in
+    # the browser. Refresh requested icons only, leaving the rest on demand.
+    if key in _checked or (_previews is not None and key in _previews):
+        _checked.discard(key)
+        request(key)
 
 
 def icon_id(uid, asset_path):
@@ -72,6 +75,12 @@ def _close_library():
 def _poll_library():
     global _library, _library_icons, _library_cursor, _library_process, _next_pass, _check_install_at
     from . import app
+    if bpy.context.scene.ruster.busy:
+        # The library renderer resumes from its published index. Yield the
+        # worker slot to foreground requests without waiting on the UI thread.
+        if _library_process is not None and _library_process.poll() is None:
+            _library_process.terminate()
+        return 1.
     cache = scene.cache_dir()
     now = time.monotonic()
     if _library_process is not None and (code := _library_process.poll()) is not None:
@@ -114,7 +123,7 @@ def _poll_library():
             if time.monotonic() - now >= .004:
                 break
         if rows:
-            app.redraw()
+            app.redraw_loading()
             return .05
     return 1.
 
@@ -227,7 +236,7 @@ def tick():
             if time.monotonic() >= deadline:
                 return .03
         _scanner = None
-        app.redraw()
+        app.redraw_loading()
     if _job:
         process, uid, target, started = _job
         if process.poll() is None and time.monotonic() - started < 120:
@@ -235,7 +244,9 @@ def tick():
         _stop_worker()
         if _current(cache, uid, target):
             _load(uid, target)
-            app.redraw()
+            app.redraw_loading()
+    if bpy.context.scene.ruster.busy:
+        return .5
     while _pending and _job is None:
         uid = next(iter(_pending))
         del _pending[uid]

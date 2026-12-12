@@ -27,6 +27,8 @@ _visual_queue = []
 _visual_iterator = None
 _visual_uid = None
 _visual_scene = None
+_visual_groups = {}
+_visual_model = None
 VISUALS_PER_TICK = 32
 VISUAL_TIME_BUDGET = .008
 _session_dirs = []
@@ -177,10 +179,22 @@ def redraw():
             area.tag_redraw()
 
 
+def redraw_loading():
+    """Progress text changes do not require re-rendering a large viewport."""
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type in {'TOPBAR','PROPERTIES'}:
+                area.tag_redraw()
+            elif area.type=='VIEW_3D':
+                for region in area.regions:
+                    if region.type in {'UI','HEADER'}:region.tag_redraw()
+
+
 def poll_job():
     global _job, _job_log, _visual_queue, _job_action, _job_ids
     if bpy.context.window_manager.is_interface_locked:return .5
     state = bpy.context.scene.ruster
+    previous=(state.asset_status,state.asset_progress_known,state.asset_progress)
     progress = {}
     try:
         progress = json.loads((scene.cache_dir() / 'progress.json').read_text())
@@ -201,7 +215,7 @@ def poll_job():
     except (OSError, ValueError):
         pass
     if _job and _job.poll() is None:
-        redraw()
+        if previous!=(state.asset_status,state.asset_progress_known,state.asset_progress):redraw_loading()
         return .5
     code = _job.returncode if _job else 0
     _job = None
@@ -220,7 +234,8 @@ def poll_job():
             issues=json.loads((scene.cache_dir()/'asset-report.json').read_text())
             errors={int(item['uid']):item['error'] for item in issues}
         except (OSError,ValueError,KeyError,TypeError):errors={}
-        for obj in scene.prefab_roots():
+        roots=scene.prefab_roots()
+        for obj in roots:
             uid=int(obj['ruster_uid'])
             if uid not in completed_ids:continue
             obj['ruster_model_status']='Model loading cancelled' if _job_cancelled else 'Model unavailable'
@@ -233,7 +248,7 @@ def poll_job():
         for uid in completed_ids:
             thumbnails.converted(uid)
         waiting=set(_visual_queue)
-        _visual_queue.extend(sorted({int(obj['ruster_uid']) for obj in scene.prefab_roots()} & completed_ids-waiting))
+        _visual_queue.extend(sorted({int(obj['ruster_uid']) for obj in roots} & completed_ids-waiting))
         state.busy=bool(_visual_queue)
         if _visual_queue:
             state.asset_status='Linking original models into the scene…'
@@ -256,44 +271,81 @@ def poll_job():
     return None
 
 
+def reset_visuals():
+    """Drop all references to Blender IDs before a scene change or undo."""
+    global _visual_iterator,_visual_uid,_visual_scene,_visual_model
+    _visual_groups.clear()
+    _visual_iterator=_visual_uid=_visual_scene=_visual_model=None
+
+
+def visual_objects(uid):
+    """Index the queued types in one pass, retaining only this batch's roots."""
+    global _visual_scene
+    key=(bpy.context.scene.as_pointer(),len(bpy.context.scene.objects))
+    if key!=_visual_scene:
+        _visual_groups.clear()
+        _visual_scene=key
+    if uid not in _visual_groups:
+        _visual_groups.clear()
+        _visual_groups.update((item,[]) for item in _visual_queue)
+        for obj in scene.prefab_roots():
+            group=_visual_groups.get(int(obj['ruster_uid']))
+            if group is not None:group.append(obj)
+    return _visual_groups.pop(uid)
+
+
 def load_visuals():
     # Bound repeated placements too: one UID can represent thousands of copies.
     # A single library link is indivisible, but no further copies block that tick.
-    global _visual_iterator,_visual_uid,_visual_scene
+    global _visual_iterator,_visual_uid,_visual_model
     if bpy.context.window_manager.is_interface_locked:return .1
+    state=bpy.context.scene.ruster
+    if _visual_scene and _visual_scene[0]!=bpy.context.scene.as_pointer():reset_visuals()
     if _visual_queue:
         uid=_visual_queue[0]
         from . import preview_jobs
-        try:preparation,error=preview_jobs.prepare(uid)
-        except Exception as failure:preparation,error='ERROR',str(failure)
+        new_type=_visual_iterator is None or _visual_uid!=uid
+        preparation='READY'
+        if new_type:
+            try:preparation,error=preview_jobs.prepare(uid)
+            except Exception as failure:preparation,error='ERROR',str(failure)
         if preparation=='WAIT':
-            state=bpy.context.scene.ruster
-            state.busy=True;state.asset_progress_known=False
-            state.asset_status='Preparing original model preview in the background…'
-            redraw();return .1
+            message='Preparing original model preview in the background…'
+            if state.asset_status!=message:
+                state.busy=True;state.asset_progress_known=False
+                state.asset_status=message
+                redraw_loading()
+            return .1
         if preparation=='ERROR':
             preview_jobs.cancel()
-            _visual_queue.pop(0);_visual_iterator=None;_visual_uid=None
-            for obj in scene.prefab_roots():
-                if int(obj['ruster_uid'])==uid:
+            for obj in visual_objects(uid):
+                try:
+                    if int(obj['ruster_uid'])!=uid:continue
                     obj['ruster_model_status']='Preview preparation failed'
                     obj['ruster_model_error']=error
                     obj['ruster_model_error_kind']='PREVIEW'
+                except ReferenceError:continue
+            _visual_queue.pop(0)
+            if not _visual_queue:reset_visuals()
             bpy.context.scene.ruster.asset_status=error
             bpy.context.scene.ruster.busy=bool(_visual_queue or _pending_asset_ids or _job)
             redraw();return .05 if _visual_queue else None
-        current_scene=bpy.context.scene.as_pointer()
-        if _visual_iterator is None or _visual_uid!=uid or _visual_scene!=current_scene:
-            _visual_iterator=iter([obj for obj in scene.prefab_roots() if int(obj['ruster_uid'])==uid])
-            _visual_uid=uid;_visual_scene=current_scene
+        if new_type:
+            _visual_iterator=iter(visual_objects(uid))
+            _visual_uid=uid;_visual_model=None
         deadline=time.perf_counter()+VISUAL_TIME_BUDGET
         for _index in range(VISUALS_PER_TICK):
             obj=next(_visual_iterator,None)
             if obj is None:
-                _visual_queue.pop(0);_visual_iterator=None;_visual_uid=None
+                _visual_queue.pop(0);_visual_iterator=None;_visual_uid=None;_visual_model=None
                 break
             try:
-                loaded=scene.attach_visual(obj,force=True,prepared=True)
+                if int(obj['ruster_uid'])!=uid:continue
+                if _visual_model is not None:
+                    loaded=scene.link_visual(obj,_visual_model)
+                else:
+                    loaded=scene.attach_visual(obj,force=True,prepared=True)
+                    if loaded and obj.get('ruster_visual'):_visual_model=obj.instance_collection
                 if loaded and not obj.get('ruster_marker'):
                     if not obj.get('ruster_spawner_preview'):obj['ruster_model_status']='Model loaded'
                     frame_first_model(obj)
@@ -313,10 +365,8 @@ def load_visuals():
                 obj['ruster_model_error']=str(error)
                 bpy.context.scene.ruster.asset_status = f'Could not load {obj.name}: {error}'
             if time.perf_counter()>=deadline:break
-    else:
-        _visual_iterator=None;_visual_uid=None
-    bpy.context.scene.ruster.busy=bool(_visual_queue or _pending_asset_ids or (_job is not None and _job.poll() is None))
-    state=bpy.context.scene.ruster
+    if not _visual_queue:reset_visuals()
+    state.busy=bool(_visual_queue or _pending_asset_ids or _job is not None)
     if _visual_queue and _job is None:
         state.asset_status=f'Linking original models · {len(_visual_queue):,} asset types remaining'
         state.asset_progress_known=False
@@ -326,7 +376,8 @@ def load_visuals():
         state.asset_status=(f"{counts['READY']:,} placements loaded · {counts['ISSUE']:,} with issues · "
             f"{counts['MISSING']:,} not loaded · {counts['HELPER']:,} helpers")
         state.asset_progress_known=False
-    redraw()
+    if not _visual_queue:redraw()
+    elif new_type:redraw_loading()
     return .05 if _visual_queue else None
 
 
@@ -785,10 +836,10 @@ class RUSTER_OT_cancel_assets(bpy.types.Operator):
     bl_idname='ruster.cancel_assets'
     bl_label='Cancel Asset Loading'
     def execute(self,context):
-        global _job_cancelled,_visual_iterator,_visual_uid
+        global _job_cancelled
         cancelled=_pending_asset_ids|_job_ids|set(_visual_queue)
         _pending_asset_ids.clear();_visual_queue.clear()
-        _visual_iterator=None;_visual_uid=None
+        reset_visuals()
         from . import preview_jobs
         preview_jobs.cancel()
         _job_cancelled=True
@@ -1004,14 +1055,12 @@ class RUSTER_OT_select_model_status(bpy.types.Operator):
 
 @persistent
 def before_scene_replace(_dummy):
-    global _visual_iterator,_visual_uid
-    _visual_iterator=None;_visual_uid=None
+    reset_visuals()
 
 
 @persistent
 def after_undo(_dummy):
-    global _visual_iterator,_visual_uid
-    _visual_iterator=None;_visual_uid=None
+    reset_visuals()
     if not hasattr(bpy.context.scene,'ruster'):return
     objects=scene.prefab_roots()
     for obj in objects:
@@ -1021,8 +1070,7 @@ def after_undo(_dummy):
 
 @persistent
 def after_load(_dummy):
-    global _visual_iterator,_visual_uid
-    _visual_iterator=None;_visual_uid=None
+    reset_visuals()
     from . import preview_jobs
     preview_jobs.cancel()
     from . import editing
@@ -1137,7 +1185,7 @@ def register():
 
 
 def unregister():
-    global _job,_job_log,_job_action,_job_cancelled,_visual_iterator,_visual_uid
+    global _job,_job_log,_job_action,_job_cancelled
     from . import ui,preferences,studio
     from . import quitting
     from . import preview_jobs
@@ -1169,7 +1217,7 @@ def unregister():
     _pending_asset_ids.clear()
     _job_ids.clear()
     _visual_queue.clear()
-    _visual_iterator=None;_visual_uid=None
+    reset_visuals()
     from . import mcp_bridge
     mcp_bridge.unregister()
     ui.unregister()

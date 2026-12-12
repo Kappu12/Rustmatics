@@ -126,7 +126,7 @@ def new_prefab():
     from . import quitting
     from . import preview_jobs
     preview_jobs.cancel()
-    app._visual_queue.clear();app._visual_iterator=None;app._visual_uid=None
+    app._visual_queue.clear();app.reset_visuals()
     quitting.reset()
     scene.clear_scene()
     state = bpy.context.scene.ruster

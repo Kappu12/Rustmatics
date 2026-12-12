@@ -182,8 +182,13 @@ def boundary(obj):
         lines=[vertices[i] for vertices,_faces,edges in shapes for edge in edges for i in edge]
         triangles=[vertices[i] for vertices,faces,_edges in shapes for face in faces for i in face]
         cached={'signature':signature,'lines':lines,'triangles':triangles,'batch':None,'surface_batch':None,'bvh':None}
-        extents=[max(v[i] for v in triangles)-min(v[i] for v in triangles) for i in range(3)] if triangles else (0,0,0)
-        cached['size']=math.prod(extents)
+        if triangles:
+            bounds=[(min(v[i] for v in triangles),max(v[i] for v in triangles)) for i in range(3)]
+            cached['size']=math.prod(hi-lo for lo,hi in bounds)
+            cached['corners']=[Vector((x,y,z,1.)) for x in bounds[0] for y in bounds[1] for z in bounds[2]]
+        else:
+            cached['size']=0.
+            cached['corners']=[]
         if len(_geometry)>4096:_geometry.clear()
         _geometry[key]=cached
     return cached
@@ -193,17 +198,37 @@ def region_key(context):
     return (context.window.as_pointer(),context.area.as_pointer(),context.region.as_pointer())
 
 
+def near_pointer(cached,view,point,radius):
+    """Conservative screen bounds for hover. Never reject a box crossing the eye."""
+    if not cached['corners']:return True
+    if cached.get('view')!=view:
+        matrix,width,height=view
+        corners=[matrix @ corner for corner in cached['corners']]
+        rect=None
+        if all(c.w>1e-8 for c in corners):
+            xs=[(c.x/c.w+1)*width/2 for c in corners]
+            ys=[(c.y/c.w+1)*height/2 for c in corners]
+            rect=(min(xs),max(xs),min(ys),max(ys))
+        cached.update(view=view,rect=rect)
+    if cached['rect'] is None:return True
+    left,right,bottom,top=cached['rect']
+    return left-radius<=point[0]<=right+radius and bottom-radius<=point[1]<=top+radius
+
+
 def candidates(context,point):
     if not overlay_enabled(context):return []
     matrix=context.region_data.perspective_matrix
     width,height=context.region.width,context.region.height
+    view=(matrix.copy().freeze(),width,height)
     radius=8*context.preferences.system.ui_scale
     hits=[];faces=[]
     origin=view3d_utils.region_2d_to_origin_3d(context.region,context.region_data,point,clamp=context.space_data.clip_end)
     direction=view3d_utils.region_2d_to_vector_3d(context.region,context.region_data,point)
     for obj in visible_volumes(context):
         if obj.hide_select:continue
-        cached=boundary(obj);lines=cached['lines']
+        cached=boundary(obj)
+        if not near_pointer(cached,view,point,radius):continue
+        lines=cached['lines']
         clips=[matrix @ v.to_4d() for v in lines]
         segments=[segment for a,b in zip(clips[::2],clips[1::2])
             if (segment:=volume_picking.project_segment(a,b,width,height)) is not None]

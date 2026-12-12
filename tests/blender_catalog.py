@@ -224,7 +224,16 @@ def run():
         try:
             app.after_load(None)
             assert app._visual_queue.count(43)==1 and not requests
-            while app._visual_queue:app.load_visuals()
+            native_attach=scene.attach_visual
+            reads=[]
+            def counted_attach(obj,**kwargs):
+                reads.append(obj['ruster_uid'])
+                return native_attach(obj,**kwargs)
+            scene.attach_visual=counted_attach
+            try:
+                while app._visual_queue:app.load_visuals()
+            finally:scene.attach_visual=native_attach
+            assert reads.count('43')==1,reads
             assert all(obj.get('ruster_visual') for obj in copies)
             assert len({obj.instance_collection for obj in copies})==1
             assert all(obj.name==before[obj][0] and obj.matrix_world==before[obj][1] for obj in copies)

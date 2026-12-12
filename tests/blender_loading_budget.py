@@ -35,6 +35,24 @@ def run():
             app._visual_queue=[42];calls.clear();app.load_visuals()
             bpy.ops.ruster.cancel_assets();app.load_visuals()
             assert not app._visual_queue and app._visual_iterator is None
+            assert not app._visual_groups and app._visual_model is None
+            # Distinct model types should not each walk the entire imported map.
+            roots=scene.prefab_roots()
+            for i,obj in enumerate(roots):obj['ruster_uid']=str(100+i%100)
+            native_roots=scene.prefab_roots
+            scans=[]
+            def counted_roots():
+                scans.append(1)
+                return native_roots()
+            scene.prefab_roots=counted_roots
+            try:
+                calls.clear();app._visual_queue=list(range(100,200))
+                while app._visual_queue:app.load_visuals()
+                assert len(calls)==len(set(calls))==1999
+                assert len(scans)==2,scans  # One index and one final summary.
+                assert not app._visual_groups
+            finally:scene.prefab_roots=native_roots
+            print(f'RUSTER_BATCH_INDEX_OK: 100 types, {len(scans)} scans',flush=True)
             print(f'RUSTER_LOADING_BUDGET_OK: 1999 placements in {elapsed:.3f}s; maximum {app.VISUALS_PER_TICK} per tick',flush=True)
         finally:scene.attach_visual=native_attach;app.request_assets=native_request
         native_summary=loading.model_summary;counts=[]

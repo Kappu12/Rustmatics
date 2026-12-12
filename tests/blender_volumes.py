@@ -4,7 +4,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
 if '--' in sys.argv:sys.path.insert(0,sys.argv[sys.argv.index('--')+1])
 import bpy,ruster
-from mathutils import Vector
+from mathutils import Vector,Matrix
 from ruster import scene,studio,volumes,quitting,app
 from ruster.core import wire
 
@@ -23,6 +23,14 @@ def run():
     with tempfile.TemporaryDirectory() as directory:
         os.environ['RUSTER_USER_DIR']=directory
         ruster.register();studio.new_prefab()
+        box={'corners':[Vector((x,y,z,1)) for x in (-.5,.5) for y in (-.5,.5) for z in (-.5,.5)]}
+        view=(Matrix.Identity(4).freeze(),100,100)
+        assert volumes.near_pointer(box,view,(50,50),8)
+        assert volumes.near_pointer(box,view,(81,50),8)
+        assert not volumes.near_pointer(box,view,(90,50),8)
+        assert volumes.near_pointer(box,(view[0],200,100),(90,50),8),'Resizing kept stale bounds'
+        crossing=Matrix.Identity(4);crossing[3]=(0,0,1,0)
+        assert volumes.near_pointer(box,(crossing.freeze(),100,100),(90,50),8)
         cache=scene.cache_dir()/'prefabs';cache.mkdir(parents=True)
         for uid,kind in enumerate(('BoxCollider','SphereCollider','CapsuleCollider'),1):
             data=asset(uid,kind)

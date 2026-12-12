@@ -267,6 +267,14 @@ def model_asset_key(uid,signature=None):
     return str(uid)+(':'+token if token else '')+':view4'
 
 
+def link_visual(root,model):
+    """Reuse the verified library for subsequent copies of this prefab."""
+    root.instance_type='COLLECTION';root.instance_collection=model
+    model_attached(root)
+    name_prefab(root,model.get('ruster_asset_name',root.name))
+    return True
+
+
 def attach_visual(root,force=False,prepared=False,*,transient=False):
     if root.get('ruster_visual') and not force:
         return True
@@ -312,10 +320,7 @@ def attach_visual(root,force=False,prepared=False,*,transient=False):
         model=linked_collection(model_path,collection_name)
         if model.get('ruster_asset_key')!=asset_key or not model.get('ruster_model_verified') or model.get('ruster_model_version')!=VERSION:
             raise ValueError('Cached prefab model does not match the original asset; refresh its assets')
-        root.instance_type='COLLECTION';root.instance_collection=model
-        model_attached(root)
-        name_prefab(root,model.get('ruster_asset_name',root.name))
-        return True
+        return link_visual(root,model)
     if not bpy.app.background and not prepared:
         # Placement, replace, restore and assembly import also reach this path.
         # Only the bounded loader may construct a prepared foreground preview.
