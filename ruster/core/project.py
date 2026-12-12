@@ -10,6 +10,7 @@ from .wire import FormatError
 SCHEMA = 1
 MAX_MEMBER = 1024 * 1024 * 1024
 MAX_TOTAL = 2 * MAX_MEMBER
+COMPRESSED_BLEND_HEADERS = (b'\x28\xb5\x2f\xfd', b'\x1f\x8b')  # Zstandard, gzip
 
 
 def atomic_write(path, data, *, overwrite=True):
@@ -43,10 +44,13 @@ def save(path, blend_path, mode, source_map=None, title='Untitled'):
     from ruster import __version__
     manifest = {'format': 'ruster', 'schema': SCHEMA, 'app_version': __version__,
                 'title': title, 'mode': mode, 'files': {}}
+    compressed_scene = False
     for name, file in files.items():
         if file.stat().st_size > MAX_MEMBER:
             raise FormatError('Project member exceeds the size limit')
         with file.open('rb') as stream:
+            if name == 'scene.blend':
+                compressed_scene = stream.peek(4).startswith(COMPRESSED_BLEND_HEADERS)
             manifest['files'][name] = hashlib.file_digest(stream, 'sha256').hexdigest()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -56,7 +60,12 @@ def save(path, blend_path, mode, source_map=None, title='Untitled'):
         with zipfile.ZipFile(temp, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
             archive.writestr('manifest.json', json.dumps(manifest, indent=2))
             for name, file in files.items():
-                archive.write(file, name)
+                # Blender has already compressed the scene. Deflating large
+                # packed libraries again stalls the editor during recovery.
+                if name == 'scene.blend' and compressed_scene:
+                    archive.write(file, name, compress_type=zipfile.ZIP_STORED)
+                else:
+                    archive.write(file, name)
         os.replace(temp, path)
     finally:
         if os.path.exists(temp):
@@ -89,7 +98,7 @@ def unpack(path, destination):
         for name, data in content.items():
             if hashlib.sha256(data).hexdigest() != hashes[name]:
                 raise FormatError(f'Project integrity check failed: {name}')
-        if not content['scene.blend'].startswith((b'BLENDER', b'\x28\xb5\x2f\xfd', b'\x1f\x8b')):
+        if not content['scene.blend'].startswith((b'BLENDER', *COMPRESSED_BLEND_HEADERS)):
             raise FormatError('Invalid Blender scene')
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)

@@ -76,6 +76,25 @@ def test_project_roundtrip(tmp_path,mode):
         assert (tmp_path/'opened/source.map').read_bytes() == source.read_bytes()
 
 
+@pytest.mark.parametrize('header,method', [
+    (b'\x28\xb5\x2f\xfd', zipfile.ZIP_STORED),
+    (b'\x1f\x8b', zipfile.ZIP_STORED),
+    (b'BLENDER', zipfile.ZIP_DEFLATED),
+])
+def test_project_skips_second_compression_for_packed_scene(tmp_path, header, method):
+    blend = tmp_path/'scene.blend'
+    blend.write_bytes(header + bytes(range(256))*512)
+    source = tmp_path/'source.map'
+    source.write_bytes(b'world'*100)
+    path = tmp_path/'test.ruster'
+    project.save(path, blend, 'MAP', source)
+    with zipfile.ZipFile(path) as archive:
+        assert archive.getinfo('scene.blend').compress_type == method
+        assert archive.getinfo('source.map').compress_type == zipfile.ZIP_DEFLATED
+    project.unpack(path, tmp_path/'opened')
+    assert (tmp_path/'opened/scene.blend').read_bytes() == blend.read_bytes()
+
+
 def test_project_rejects_traversal_and_unsupported_version(tmp_path):
     path = tmp_path/'bad.ruster'
     with zipfile.ZipFile(path,'w') as archive:
