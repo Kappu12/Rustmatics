@@ -27,13 +27,14 @@ def model_state(obj,pending):
 
 def model_summary():
     from . import app
-    pending=app._pending_asset_ids|app._job_ids|set(app._visual_queue)
+    pending=app._pending_asset_ids|app._job_ids|set(app._visual_queue)|app._import_ids.keys()
     counts=dict.fromkeys(('READY','LOADING','MISSING','ISSUE','HELPER'),0)
     for obj in scene.prefab_roots():counts[model_state(obj,pending)]+=1
     return counts
 
 
 def header_label(state,counts):
+    if state.busy and counts['LOADING']:return f"Loading models · {counts['LOADING']:,} left"
     if state.busy:return 'Loading assets…'
     if counts['ISSUE']:return f"Models: {counts['ISSUE']:,} with issues"
     if counts['MISSING']:return f"Models: {counts['MISSING']:,} not loaded"

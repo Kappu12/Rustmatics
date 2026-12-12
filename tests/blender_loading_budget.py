@@ -121,6 +121,45 @@ def run():
         assert quitting._status_scan is None,'New retained references to the previous scene'
         assert len(samples)>len(scene.prefab_roots())//quitting.STATUS_STEPS_PER_TICK
         print(f'RUSTER_STATUS_BUDGET_OK: {len(samples)} ticks; maximum {max(samples)*1000:.2f}ms',flush=True)
+        # A map with >100 uncached types should progress without manual model
+        # selection, prioritizing common pieces and ignoring deleted roots.
+        studio.new_prefab()
+        objects=[scene.root_object([wire.encode(2,0,i)],bpy.context.scene.collection)
+                 for i in [*range(1,111),109,109]]
+        batches=[]
+        def fake_start(action,ids):
+            assert action=='extract'
+            batches.append(list(ids))
+            app._job_action=action;app._job_ids=set(ids);app._job_cancelled=False
+            app._job=SimpleNamespace(poll=lambda:0,returncode=0)
+            bpy.context.scene.ruster.busy=True
+        def fake_link(obj,**kwargs):
+            obj['ruster_visual']=True
+            return True
+        app.start_job=fake_start;scene.attach_visual=fake_link
+        try:
+            app.request_missing_visuals(objects,batch_import=True)
+            assert len(batches)==1 and 109 in batches[0]
+            assert loading.model_summary()['LOADING']==len(objects)
+            bpy.data.objects.remove(objects[109],do_unlink=True)
+            while app._job or app._visual_queue:
+                if app._job:app.poll_job()
+                else:app.load_visuals()
+                assert len(batches)<20
+            assert all(len(batch)<=app.IMPORT_BATCH_SIZE for batch in batches)
+            assert sorted(uid for batch in batches for uid in batch)==list(range(1,110))
+            assert not app._import_ids and not bpy.context.scene.ruster.busy
+            assert loading.model_summary()['READY']==111
+            for root in scene.prefab_roots():root['ruster_visual']=False
+            app.request_missing_visuals(scene.prefab_roots(),batch_import=True)
+            assert app._import_ids
+            bpy.ops.ruster.cancel_assets()
+            app.poll_job()
+            assert not app._import_ids and not app._job and not app._visual_queue
+            assert loading.model_summary()['MISSING']==111
+            print('RUSTER_IMPORT_BATCHES_OK',flush=True)
+        finally:
+            app.start_job=native_start;scene.attach_visual=native_attach
         ruster.unregister()
 
 

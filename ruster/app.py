@@ -1,5 +1,6 @@
 """Application lifecycle, native Blender operators, and background asset jobs."""
 import base64
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,8 @@ _pending_project = None
 _job_cancelled = False
 _pending_asset_ids=set()
 _job_ids=set()
+_import_ids={}
+IMPORT_BATCH_SIZE=16
 
 
 def category_items(state,context):
@@ -150,6 +153,7 @@ def request_assets(ids):
     # A completed process still owns its IDs until poll_job consumes the result.
     # Replacing it between timer ticks used to strand the previous placements.
     active=_job_ids if _job is not None and _job_action=='extract' and not _job_cancelled else set()
+    for uid in ids:_import_ids.pop(uid,None)
     _pending_asset_ids.update(ids-active)
     for obj in scene.prefab_roots():
         if int(obj['ruster_uid']) in ids:
@@ -267,6 +271,7 @@ def poll_job():
                 if int(obj['ruster_uid']) in pending:
                     obj['ruster_model_status']='Model loading failed'
                     obj['ruster_model_error']=str(error)
+    if not _visual_queue and start_next_import():return .5
     redraw()
     return None
 
@@ -307,7 +312,7 @@ def load_visuals():
         new_type=_visual_iterator is None or _visual_uid!=uid
         preparation='READY'
         if new_type:
-            try:preparation,error=preview_jobs.prepare(uid)
+            try:preparation,error=preview_jobs.prepare(uid,_visual_queue[1:8])
             except Exception as failure:preparation,error='ERROR',str(failure)
         if preparation=='WAIT':
             message='Preparing original model preview in the background…'
@@ -326,7 +331,9 @@ def load_visuals():
                     obj['ruster_model_error_kind']='PREVIEW'
                 except ReferenceError:continue
             _visual_queue.pop(0)
-            if not _visual_queue:reset_visuals()
+            if not _visual_queue:
+                reset_visuals()
+                if start_next_import():return None
             bpy.context.scene.ruster.asset_status=error
             bpy.context.scene.ruster.busy=bool(_visual_queue or _pending_asset_ids or _job)
             redraw();return .05 if _visual_queue else None
@@ -365,7 +372,9 @@ def load_visuals():
                 obj['ruster_model_error']=str(error)
                 bpy.context.scene.ruster.asset_status = f'Could not load {obj.name}: {error}'
             if time.perf_counter()>=deadline:break
-    if not _visual_queue:reset_visuals()
+    if not _visual_queue:
+        reset_visuals()
+        if start_next_import():return None
     state.busy=bool(_visual_queue or _pending_asset_ids or _job is not None)
     if _visual_queue and _job is None:
         state.asset_status=f'Linking original models · {len(_visual_queue):,} asset types remaining'
@@ -402,17 +411,46 @@ def restore_cached_visuals(objects=None):
     queue_visuals(ready)
 
 
-def request_missing_visuals(objects):
+def start_next_import():
+    """Run one conversion batch after the previous models have been linked."""
+    if not _import_ids or _job is not None or _visual_queue:return False
+    # Undo or deletion can remove the last copy while another batch runs.
+    needed={int(obj['ruster_uid']) for obj in scene.prefab_roots()
+            if not obj.get('ruster_visual') and not obj.get('ruster_marker')}
+    batch=[]
+    for uid in list(_import_ids):
+        del _import_ids[uid]
+        if uid in needed:batch.append(uid)
+        if len(batch)==IMPORT_BATCH_SIZE:break
+    if not batch:return False
+    if request_assets(batch):return True
+    _import_ids.clear()
+    bpy.context.scene.ruster.busy=False
+    return False
+
+
+def request_missing_visuals(objects, *, batch_import=None):
     objects=list(objects)
-    ids={int(obj['ruster_uid']) for obj in objects if not obj.get('ruster_visual') and not obj.get('ruster_marker')}
+    counts=Counter(int(obj['ruster_uid']) for obj in objects if not obj.get('ruster_visual') and not obj.get('ruster_marker'))
     # Cached models can always recover incrementally, even when uncached unique
     # IDs exceed the conversion batch limit.
     restore_cached_visuals(objects)
-    ids.difference_update(_visual_queue)
-    if len(ids)>100:
+    active=_job_ids if not _job_cancelled else set()
+    ids=counts.keys()-set(_visual_queue)-active-_pending_asset_ids-_import_ids.keys()
+    # Unattended imports must not start a whole map's worth of conversions.
+    # Desktop users see progress and can cancel the automatic batches.
+    if batch_import is None:batch_import=not bpy.app.background
+    if not batch_import and len(ids)>100:
         bpy.context.scene.ruster.asset_status=(f'{len(objects):,} prefab placements imported. '
             'Select placements to load up to 100 different models at a time.')
         return False
+    if batch_import and (len(ids)>IMPORT_BATCH_SIZE or len(ids|_pending_asset_ids)>100):
+        # Prioritize the most repeated models, and never let a large import
+        # occupy the pending queue used by interactive placement requests.
+        for uid,_count in counts.most_common():
+            if uid in ids:_import_ids[uid]=None
+        start_next_import()
+        return
     if ids:request_assets(ids)
 
 
@@ -837,7 +875,8 @@ class RUSTER_OT_cancel_assets(bpy.types.Operator):
     bl_label='Cancel Asset Loading'
     def execute(self,context):
         global _job_cancelled
-        cancelled=_pending_asset_ids|_job_ids|set(_visual_queue)
+        cancelled=_pending_asset_ids|_job_ids|set(_visual_queue)|_import_ids.keys()
+        _import_ids.clear()
         _pending_asset_ids.clear();_visual_queue.clear()
         reset_visuals()
         from . import preview_jobs
@@ -1046,7 +1085,7 @@ class RUSTER_OT_select_model_status(bpy.types.Operator):
     def execute(self,context):
         from .loading import model_state
         from .placement import select
-        pending=_pending_asset_ids|_job_ids|set(_visual_queue)
+        pending=_pending_asset_ids|_job_ids|set(_visual_queue)|_import_ids.keys()
         objects=[obj for obj in scene.prefab_roots() if model_state(obj,pending)==self.status]
         select(objects)
         self.report({'INFO'},f'{len(objects):,} placements selected')
@@ -1070,6 +1109,7 @@ def after_undo(_dummy):
 
 @persistent
 def after_load(_dummy):
+    _import_ids.clear()
     reset_visuals()
     from . import preview_jobs
     preview_jobs.cancel()
@@ -1215,6 +1255,7 @@ def unregister():
         km.keymap_items.remove(item)
     _keymaps.clear()
     _pending_asset_ids.clear()
+    _import_ids.clear()
     _job_ids.clear()
     _visual_queue.clear()
     reset_visuals()

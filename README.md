@@ -30,6 +30,14 @@ Keep the application folder together. The package includes its Blender runtime a
 4. Add a prefab and arrange it in the viewport. Models and materials load on demand, with progress shown in **Model Loading**.
 5. Save a `.ruster` project, then export a RustEdit 2 monument (`.asset`) or a legacy RustEdit bundle (`.prefab`).
 
+On desktop, imported maps and prefabs show wire boxes until their models load.
+Rustmatics links cached models first and prepares large sets of missing models
+in batches of 16, starting with the types used most often. Open **Model Loading**
+to see how many placements remain or cancel the queue. Cancel keeps the
+placements and finished previews. Spawn points, colliders and other helpers
+can still show outlines after loading. The **Volumes** toggle controls collider
+overlays.
+
 If you have RustEdit installed, its folder can also be selected in **Preferences > Assets** as a source for prefab names through its local `stringpool.txt`.
 
 Shift+A and the Prefab Browser use RustEdit’s local `PreviewImages` when

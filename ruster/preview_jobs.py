@@ -27,7 +27,7 @@ def cancel():
     job['temporary'].cleanup()
 
 
-def prepare(uid):
+def prepare(uid,upcoming=()):
     """Return READY/WAIT/ERROR. No bpy model construction happens in this call."""
     global _job
     # Headless callers already have no interactive viewport to starve.
@@ -50,8 +50,8 @@ def prepare(uid):
             return 'WAIT',''
         try:
             result=json.loads(_job['report'].read_text())
-            if process.returncode or result.get('error'):
-                return 'ERROR',result.get('error') or f'Preview worker exited with code {process.returncode}'
+            if result.get('error'):
+                return 'ERROR',result['error']
             if result.get('asset_key')!=asset_key:
                 return 'ERROR','Asset cache changed during preview preparation; retry loading'
             if not library_path(asset_key).is_file():
@@ -78,6 +78,7 @@ def prepare(uid):
         '--disable-autoexec','--python-exit-code','1','--python',
         str(Path(__file__).parent/'assets'/'preview_worker.py'),'--',
         '--cache',str(cache),'--uid',str(uid),'--report',str(report),'--parent-pid',str(os.getpid())]
+    if upcoming:command.extend(['--upcoming',*map(str,upcoming)])
     try:
         process=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,env=environment,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)

@@ -451,18 +451,28 @@ def bundle_inventory(root):
     return inventory
 
 
+EXTRACTION_GROUP_SIZE = 8
+
+
 def extract_one(install, cache, uid, inventory=None):
+    return extract_group(install, cache, [uid], inventory)
+
+
+def extract_group(install, cache, ids, inventory=None, *, offset=0, total=None):
     from ruster.assets.streaming import streamed_bundles
-    entry=find(cache,uid)
+    if not 1 <= len(ids) <= EXTRACTION_GROUP_SIZE:
+        raise ValueError('Invalid extraction group size')
     selected=set()
-    if entry and entry[2] and entry[2].startswith('@scene:'):
-        selected.add('buildplayer-'+entry[2][7:].lower())
+    for uid in ids:
+        entry=find(cache,uid)
+        if entry and entry[2] and entry[2].startswith('@scene:'):
+            selected.add('buildplayer-'+entry[2][7:].lower())
     with streamed_bundles(lambda name: name.lower() in selected or name.lower().endswith(('.ress','.resource')),
                           skip_containers=True) as UnityPy:
-        return extract_batch(UnityPy, install, cache, [uid], inventory)
+        return extract_batch(UnityPy, install, cache, ids, inventory, offset=offset, total=total)
 
 
-def extract_batch(UnityPy, install, cache, ids, inventory=None):
+def extract_batch(UnityPy, install, cache, ids, inventory=None, *, offset=0, total=None):
     root = validate_install(install)
     cache = Path(cache)
     target = cache / 'prefabs'
@@ -549,8 +559,8 @@ def extract_batch(UnityPy, install, cache, ids, inventory=None):
             jobs.append((entry[1], uid, entry))
         else:
             failures.append({'uid': uid, 'error': 'No matching prefab in the local asset catalog'})
-    for bundle, uid, (asset_path, _, file_name, path_id) in sorted(jobs):
-        status(cache, state='EXTRACTING', current=done, total=len(jobs), item=asset_path)
+    for index,(bundle, uid, (asset_path, _, file_name, path_id)) in enumerate(sorted(jobs)):
+        status(cache, state='EXTRACTING', current=offset+index, total=total or len(ids), item=asset_path)
         try:
             path = root / bundle
             stat = path.stat()
@@ -612,27 +622,42 @@ def extract(install, cache, ids):
     cache.mkdir(parents=True, exist_ok=True)
     failures, done = [], 0
     ids = sorted(set(ids))
-    for uid in ids:
-        entry = find(cache, uid)
-        status(cache, state='EXTRACTING', current=done, total=len(ids),
-               item=entry[0] if entry else str(uid))
-        # The child writes its own report; retain aggregate progress in the parent.
-        with TemporaryDirectory(prefix='asset-report-', dir=cache) as directory:
-            report = Path(directory) / 'report.json'
+    # Amortize Python startup, bundle inventory and scene decoding across a
+    # small group. Keep the existing process memory limit and timeout. If a
+    # process dies, isolate the offending model without losing its neighbours.
+    with TemporaryDirectory(prefix='asset-report-', dir=cache) as directory:
+        def run_group(group, offset):
+            nonlocal done
+            report = Path(directory) / f'{offset}-{len(group)}.json'
+            entry = find(cache, group[0])
+            status(cache, state='EXTRACTING', current=offset, total=len(ids),
+                   item=entry[0] if entry else str(group[0]))
             try:
-                run_child('extract-one', install, cache, uid=uid, report=report)
+                run_child('extract-group', install, cache, group=json.dumps(group,separators=(',',':')),
+                          offset=offset, total=len(ids), report=report)
                 result = json.loads(report.read_text())
                 failures.extend(result['failures'])
                 done += result['done']
             except Exception as error:
-                failures.append({'uid': uid, 'error': str(error)})
+                if len(group)==1:
+                    failures.append({'uid':group[0], 'error':str(error)})
+                    return
+                middle=len(group)//2
+                run_group(group[:middle],offset)
+                run_group(group[middle:],offset+middle)
+
+        for offset in range(0,len(ids),EXTRACTION_GROUP_SIZE):
+            run_group(ids[offset:offset+EXTRACTION_GROUP_SIZE],offset)
     atomic_write(cache / 'asset-report.json', json.dumps(failures, indent=2).encode())
     status(cache, state='READY', extracted=done, failures=len(failures), current=len(ids), total=len(ids))
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['index', 'extract', 'index-bundle', 'extract-one'])
+    parser.add_argument('action', choices=['index', 'extract', 'index-bundle', 'extract-one', 'extract-group'])
+    parser.add_argument('--group',type=json.loads)
+    parser.add_argument('--offset',type=int,default=0)
+    parser.add_argument('--total',type=int)
     parser.add_argument('--install', required=True)
     parser.add_argument('--cache', required=True)
     parser.add_argument('--ids-file')
@@ -645,13 +670,16 @@ def main():
     args = parser.parse_args()
     try:
         from ruster.core.process_limits import protect_process, ASSET_MEMORY, MIB
-        child = args.action in ('index-bundle', 'extract-one')
+        child = args.action in ('index-bundle', 'extract-one', 'extract-group')
         protect_process(ASSET_MEMORY if child else 1024 * MIB, args.parent_pid)
         # Avoid BLAS thread pools/reservations in metadata and conversion workers.
         os.environ['OPENBLAS_NUM_THREADS'] = '1'
         os.environ['OMP_NUM_THREADS'] = '1'
         if args.action == 'index-bundle':
             index_bundle(args.install, args.cache, args.bundle)
+        elif args.action == 'extract-group':
+            result = extract_group(args.install,args.cache,args.group,offset=args.offset,total=args.total)
+            atomic_write(args.report,json.dumps(result).encode())
         elif args.action == 'extract-one':
             inventory = None
             if args.use_thumbnail_inventory:
@@ -666,7 +694,8 @@ def main():
             ids = json.loads(Path(args.ids_file).read_text())
             extract(args.install, args.cache, ids)
     except Exception as error:
-        status(args.cache, state='ERROR', error=str(error))
+        if args.action != 'extract-group':
+            status(args.cache, state='ERROR', error=str(error))
         traceback.print_exc()
         return 1
     return 0
