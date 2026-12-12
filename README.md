@@ -68,7 +68,7 @@ smaller volumes have priority over enclosing boxes. Hover
 brightens the type colour, and selection adds a stronger outline. The colours
 and fills only affect the editor preview; the original Rust prefab is preserved.
 
-Original prefab geometry stays read-only in the composition. Shape changes come from choosing and arranging whole assets. **Export Blender File** creates a separate scene with editable models and packed textures for rendering or further work in Blender.
+Original prefab geometry stays read-only in the composition. Shape changes come from choosing and arranging whole assets. **Export Blender File** creates a separate scene with editable models and packed textures. It opens in Blender with the scene framed and textures visible. Export skips markers with no mesh, such as sound emitters and trigger volumes. If a model still needs to load, Rustmatics identifies it before exporting.
 
 ## Choose an output
 

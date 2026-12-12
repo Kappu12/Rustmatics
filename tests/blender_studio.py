@@ -24,6 +24,62 @@ from ruster.core.rustedit_prefab import RustEditPrefab
 from tests.fixtures import sample_world, triangle_asset
 
 
+def check_mixed_export(directory, first, second):
+    # Missing models must still block export, but known meshless markers must
+    # not block a whole map just because one is the first placement.
+    try:
+        with model_export.realized_scene([first, second]):
+            raise AssertionError('An unloaded prefab was silently skipped')
+    except ValueError as error:
+        assert second.name in str(error) and 'load its original Rust model' in str(error)
+    for kind in ('SOUND', 'EFFECT', 'TERRAIN', 'VOLUME', 'HELPER'):
+        second['ruster_marker'] = kind
+        with model_export.realized_scene([second, first]) as temporary:
+            assert len(temporary.objects) == 1
+    try:
+        with model_export.realized_scene([second]):
+            raise AssertionError('Exported an empty scene')
+    except ValueError as error:
+        assert 'no readable mesh' in str(error)
+    target = directory/'mixed.blend'
+    assert bpy.ops.ruster.blend_export(filepath=str(target)) == {'FINISHED'}
+    assert target.stat().st_size and second['ruster_marker'] == 'HELPER'
+    del second['ruster_marker']
+
+    # The same texture packed in two independent libraries should fit once.
+    uid = int(second['ruster_uid'])
+    asset = triangle_asset(uid)
+    asset['materials']['mat']['texture'] = 'textures/test.png'
+    (scene.cache_dir()/'prefabs'/f'{uid}.json.gz').write_bytes(gzip.compress(json.dumps(asset).encode()))
+    assert scene.attach_visual(second)
+    def texture(obj):
+        return next(n.image for n in obj.material_slots[0].material.node_tree.nodes if n.type == 'TEX_IMAGE')
+    originals = [texture(root.instance_collection.objects[0]) for root in (first, second)]
+    assert originals[0].library != originals[1].library
+    assert originals[0].packed_file.data == originals[1].packed_file.data
+    def counts():
+        return tuple(len(ids) for ids in (bpy.data.scenes, bpy.data.objects, bpy.data.meshes,
+                                         bpy.data.materials, bpy.data.images))
+    before = counts()
+    limit = model_export.MAX_TEXTURE_BYTES
+    try:
+        model_export.MAX_TEXTURE_BYTES = originals[0].packed_file.size
+        with model_export.realized_scene([first, second], local_dependencies=True, pack_images=True) as temporary:
+            images = [texture(obj) for obj in temporary.objects]
+            assert len(images) == 2 and images[0] == images[1]
+            assert not images[0].library and images[0].packed_file.data == originals[0].packed_file.data
+        assert counts() == before
+        model_export.MAX_TEXTURE_BYTES -= 1
+        try:
+            with model_export.realized_scene([first, second], local_dependencies=True, pack_images=True):
+                raise AssertionError('Exceeded texture budget')
+        except ValueError as error:
+            assert 'copy budget' in str(error)
+        assert counts() == before
+    finally:
+        model_export.MAX_TEXTURE_BYTES = limit
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix='ruster-studio-') as tmp:
         directory=Path(tmp);os.environ['RUSTER_USER_DIR']=str(directory/'user')
@@ -156,6 +212,7 @@ def run():
         except RuntimeError:pass
         assert bpy.context.scene==original_scene
         assert counts==(len(bpy.data.scenes),len(bpy.data.objects),len(bpy.data.meshes))
+        check_mixed_export(directory, first, next(obj for obj in scene.prefab_roots() if obj != first))
         # Native per-entity settings retain opaque fields and survive movements.
         studio.new_prefab()
         native=RustEditPrefab.create(records)

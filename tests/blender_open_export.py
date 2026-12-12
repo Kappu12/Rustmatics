@@ -9,6 +9,9 @@ objects = list(bpy.context.scene.objects)
 assert objects and all(obj.type == 'MESH' and obj.library is None and obj.data.library is None for obj in objects)
 assert len(bpy.data.scenes) == 1 and not list(bpy.data.libraries)
 assert bpy.data.workspaces, 'Export has no standard Blender workspace'
+assert not bpy.context.selected_objects, 'Export opened with selection outlines'
+view = next(area.spaces.active for area in bpy.context.screen.areas if area.type == 'VIEW_3D')
+assert view.shading.type == 'SOLID' and view.shading.color_type == 'TEXTURE'
 assert all(not obj.get('ruster_kind') for obj in objects)
 for material in bpy.data.materials:
     assert material.library is None
@@ -23,6 +26,8 @@ corners = [obj.matrix_world @ Vector(corner) for obj in objects for corner in ob
 low = Vector(tuple(min(point[i] for point in corners) for i in range(3)))
 high = Vector(tuple(max(point[i] for point in corners) for i in range(3)))
 center = (low+high)/2
+assert (view.region_3d.view_location-center).length < .001
+assert view.region_3d.view_distance > (high-low).length/2
 distance = max((high-low).length*2, 5.)
 bpy.ops.object.camera_add(location=center+Vector((1, -1, 1)).normalized()*distance)
 camera = bpy.context.object

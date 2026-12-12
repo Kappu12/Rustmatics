@@ -1,11 +1,15 @@
 """Export disposable realized copies; protected Rust libraries stay read-only."""
 from contextlib import contextmanager
+import hashlib
 from pathlib import Path
 import subprocess
 import tempfile
 import bpy
 from mathutils import Matrix
 from .model_geometry import placement_meshes
+
+MAX_TEXTURE_BYTES = 256 * 1024 * 1024
+NON_MESH_MARKERS = {'SOUND', 'EFFECT', 'VOLUME', 'HELPER', 'TERRAIN'}
 
 # Only formats whose operators exist in this Blender build are offered.
 FORMATS = {
@@ -45,12 +49,12 @@ def realized_scene(roots, local_dependencies=False, pack_images=False):
     roots = list(roots)
     if not roots:raise ValueError('Select Rust prefab placements to export')
     sources, unique, vertices = [], set(), 0
-    transforms={}
+    transforms, checked = {}, {}
     for root in roots:
-        problem = model_error(root)
+        problem = model_error(root, checked)
         if problem:raise ValueError(root.name + ': ' + problem)
-        if root.get('ruster_marker') in {'SOUND','EFFECT','VOLUME'}:continue
         collection = root.instance_collection
+        if not collection and root.get('ruster_marker') in NON_MESH_MARKERS:continue
         if not collection:raise ValueError(root.name + ': load its original Rust model before model export')
         for obj,matrix in placement_meshes(root,transforms):
             # Flattened objects cannot store shear in location/rotation/scale.
@@ -66,11 +70,44 @@ def realized_scene(roots, local_dependencies=False, pack_images=False):
         raise ValueError('Export exceeds the bounded model budget; export a smaller selection')
     temporary = bpy.data.scenes.new('Rustmatics Model Export')
     meshes = {}
-    materials, images = {}, {}
+    materials, images, image_refs = {}, {}, {}
     texture_directory = tempfile.TemporaryDirectory(prefix='ruster-export-textures-')
     image_bytes = 0
-    def local_material(material):
+    def local_image(image):
         nonlocal image_bytes
+        pointer = image.as_pointer()
+        if pointer in image_refs:return image_refs[pointer]
+        packed = image.packed_file
+        if not packed:raise ValueError('Original model texture is not packed')
+        # A .blend can copy packed bytes directly without decoding the image.
+        # Independent linked prefabs often contain the same texture. Preserve
+        # distinct color/alpha interpretations even when the bytes match.
+        if packed.size > MAX_TEXTURE_BYTES:
+            raise ValueError('Textures exceed the bounded library copy budget; export a smaller selection')
+        if pack_images:
+            digest = hashlib.sha256(packed.data).hexdigest()
+            key = (digest, image.colorspace_settings.name, image.alpha_mode)
+        else:
+            key = pointer
+        if key not in images:
+            image_bytes += packed.size if pack_images else image.size[0]*image.size[1]*16
+            if image_bytes > MAX_TEXTURE_BYTES:
+                raise ValueError('Textures exceed the bounded library copy budget; export a smaller selection')
+            suffix = Path(image.filepath).suffix or '.png'
+            if pack_images:
+                result = images[key] = image.copy()
+                result.filepath_raw = '//textures/' + digest + suffix
+                for item in result.packed_files:item.filepath = result.filepath_raw
+            else:
+                # OBJ and FBX resolve actual files even for packed inputs.
+                texture = Path(texture_directory.name)/(str(pointer)+suffix)
+                texture.write_bytes(packed.data)
+                result = images[key] = bpy.data.images.load(str(texture),check_existing=False)
+                result.colorspace_settings.name = image.colorspace_settings.name
+        image_refs[pointer] = images[key]
+        return images[key]
+
+    def local_material(material):
         if not material or not local_dependencies:return material
         key=material.as_pointer()
         if key not in materials:
@@ -78,20 +115,7 @@ def realized_scene(roots, local_dependencies=False, pack_images=False):
             if result.use_nodes:
                 for node in result.node_tree.nodes:
                     if node.type!='TEX_IMAGE' or not node.image:continue
-                    image=node.image;image_key=image.as_pointer()
-                    if image_key not in images:
-                        image_bytes+=image.size[0]*image.size[1]*16
-                        if image_bytes>256*1024*1024:
-                            raise ValueError('Textures exceed the bounded library copy budget; export a smaller selection')
-                        # Native OBJ and FBX resolve image file paths even when
-                        # source images are packed in a linked model library.
-                        texture=Path(texture_directory.name)/(str(image_key)+(Path(image.filepath).suffix or '.png'))
-                        if not image.packed_file:raise ValueError('Original model texture is not packed')
-                        texture.write_bytes(image.packed_file.data)
-                        result_image=images[image_key]=bpy.data.images.load(str(texture),check_existing=False)
-                        result_image.colorspace_settings.name=image.colorspace_settings.name
-                        if pack_images:result_image.pack()
-                    node.image=images[image_key]
+                    node.image=local_image(node.image)
         return materials[key]
     window = bpy.context.window
     original_scene = window.scene if window else None
@@ -122,14 +146,12 @@ def realized_scene(roots, local_dependencies=False, pack_images=False):
             yield temporary
     finally:
         if window:window.scene = original_scene
-        for obj in list(temporary.objects):bpy.data.objects.remove(obj, do_unlink=True)
-        bpy.data.scenes.remove(temporary)
-        for mesh in meshes.values():
-            if mesh.users == 0:bpy.data.meshes.remove(mesh)
-        for material in materials.values():
-            if material.users==0:bpy.data.materials.remove(material)
-        for image in images.values():
-            if image.users==0:bpy.data.images.remove(image)
+        # Unlink in batches: removing thousands of objects individually rescans
+        # the entire document for users on every call.
+        bpy.data.batch_remove(ids=[temporary, *temporary.objects])
+        for copies in (meshes, materials, images):
+            unused = [data for data in copies.values() if data.users == 0]
+            if unused:bpy.data.batch_remove(ids=unused)
         texture_directory.cleanup()
 
 
@@ -141,10 +163,9 @@ def write_blend_scene(path, temporary):
     with tempfile.TemporaryDirectory(prefix='.ruster-blend-', dir=path.parent) as directory:
         staged = Path(directory)/path.name
         bpy.data.libraries.write(str(staged), {temporary}, fake_user=True, compress=True)
-        code = ('import bpy; bpy.context.preferences.filepaths.save_version=0; '
-                "bpy.ops.wm.save_as_mainfile(filepath=bpy.data.filepath, check_existing=False, compress=True)")
+        worker = Path(__file__).with_name('blend_export_worker.py')
         completed = subprocess.run([bpy.app.binary_path, '-b', '-t', '2', '--factory-startup',
-            '--disable-autoexec', str(staged), '--python-exit-code', '1', '--python-expr', code],
+            '--disable-autoexec', str(staged), '--python-exit-code', '1', '--python', str(worker)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=180)
         if completed.returncode or not staged.is_file() or not staged.stat().st_size:
