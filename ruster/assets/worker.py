@@ -187,10 +187,6 @@ def quaternion(value):
     return [float(value.w), float(value.x), float(value.y), float(value.z)]
 
 
-def deref(pointer):
-    return pointer.read() if pointer and pointer.path_id else None
-
-
 def export_prefab(env, root_reader, output, uid, asset_path, cache_signature=''):
     from UnityPy.helpers.MeshHelper import MeshHandler
     from ruster.core.asset_categories import is_volume
@@ -281,7 +277,8 @@ def export_prefab(env, root_reader, output, uid, asset_path, cache_signature='')
             meshes[ident]=spec
         return ident
 
-    def walk(reader, parent=None, depth=0,lod_managed=False,prefab_root=False,placement_root=False):
+    def walk(reader, parent=None, depth=0,lod_managed=False,prefab_root=False,placement_root=False,
+             child_pose=None):
         nonlocal sound_effect,particle_effect
         if depth > 128 or len(nodes) > 20000:
             raise ValueError('Prefab hierarchy exceeds the supported limit')
@@ -310,8 +307,10 @@ def export_prefab(env, root_reader, output, uid, asset_path, cache_signature='')
                     sound_components.append(component_reader)
                     node_scripts.append(component_reader)
                 elif kind in ('Transform','RectTransform','MeshRenderer','MeshFilter','SkinnedMeshRenderer','LODGroup'):
-                    components[kind]=component_reader.read()
                     component_keys[kind]=key(component_reader)
+                    # The child link already decoded its transform to get the GameObject.
+                    components[kind]=(child_pose[1] if child_pose and component_keys[kind]==child_pose[0]
+                                      else component_reader.read())
                 elif volume and kind in ('BoxCollider','SphereCollider','CapsuleCollider','MeshCollider'):
                     data=component_reader.read()
                     if getattr(data,'m_Enabled',True):node_colliders.append((kind,data))
@@ -381,9 +380,12 @@ def export_prefab(env, root_reader, output, uid, asset_path, cache_signature='')
             except Exception as error:
                 warnings.append(f'{go.m_Name}: geometry unavailable: {error}')
         for child in transform.m_Children:
-            child_transform = deref(child)
+            if not child or not child.path_id:continue
+            child_reader = child.deref()
+            child_transform = child_reader.read()
             if child_transform:
-                walk(child_transform.m_GameObject.deref(), index, depth + 1,lod_managed or bool(lods))
+                walk(child_transform.m_GameObject.deref(), index, depth + 1,lod_managed or bool(lods),
+                     child_pose=(key(child_reader),child_transform))
 
     walk(root_reader)
     marker=''
@@ -518,6 +520,37 @@ def extract_batch(UnityPy, install, cache, ids, inventory=None, *, offset=0, tot
     candidates=iter(sorted((root/name for name, _, _ in inventory),key=lambda p:('/shared/' not in p.as_posix(),p.as_posix())))
 
     class LocalEnvironment(UnityPy.Environment):
+        def __init__(self,path):
+            self.scenes = {}
+            super().__init__(path)
+
+        def prefab_reader(self,bundle,file_name,path_id,asset_path):
+            scene = file_name.startswith('@scene:')
+            name = 'BuildPlayer-'+file_name[7:] if scene else file_name
+            data = self.get_cab(name)
+            if not data or not hasattr(data,'objects'):return None
+            objects = data.objects
+            if not scene:return objects.get(path_id)
+
+            # Resume the same scan for this scene across direct requests,
+            # spawner previews and GUID references. Retain IDs, not readers.
+            key = (bundle,name)
+            if key not in self.scenes:
+                readers = objects.of_type('GameObject') if hasattr(objects,'of_type') else objects.values()
+                self.scenes[key] = ({},iter(readers))
+            roots, readers = self.scenes[key]
+            wanted = asset_path.lower()
+            if wanted in roots:return objects.get(roots[wanted])
+            for candidate in readers:
+                if candidate.type.name!='GameObject':continue
+                label = candidate.peek_name()
+                path = (candidate.read().m_Name if label is None else label).lower()
+                if path.startswith('assets/') and path.endswith('.prefab') and path not in roots:
+                    roots[path] = candidate.path_id
+                    discovered_roots.append((name,candidate.path_id,path,bundle))
+                if path==wanted:return candidate
+            return None
+
         def resolve_prefab(self,guid):
             from ruster.assets.references import guid_path
             asset_path=guid_path(self,cache,root,guid)
@@ -531,19 +564,7 @@ def extract_batch(UnityPy, install, cache, ids, inventory=None, *, offset=0, tot
             bundle,file_name,path_id=entry
             if not self.get_cab(file_name if not file_name.startswith('@scene:') else 'BuildPlayer-'+file_name[7:]):
                 self.load_file(str(root/bundle),is_dependency=True)
-            name='BuildPlayer-'+file_name[7:] if file_name.startswith('@scene:') else file_name
-            data=self.get_cab(name)
-            if not data:return None
-            if not file_name.startswith('@scene:'):return data.objects.get(path_id)
-            objects=data.objects
-            readers=objects.of_type('GameObject') if hasattr(objects,'of_type') else objects.values()
-            for candidate in readers:
-                if candidate.type.name!='GameObject':continue
-                name=candidate.peek_name().lower()
-                if name.startswith('assets/') and name.endswith('.prefab'):
-                    discovered_roots.append(('BuildPlayer-'+file_name[7:],candidate.path_id,name,bundle))
-                if name==asset_path:return candidate
-            return None
+            return self.prefab_reader(bundle,file_name,path_id,asset_path)
 
         def find_file(self, name, is_dependency=True):
             clean = name.replace('\\', '/').rsplit('/',1)[-1].lower()
@@ -596,23 +617,7 @@ def extract_batch(UnityPy, install, cache, ids, inventory=None, *, offset=0, tot
                 if bundle != current_bundle:
                     env = LocalEnvironment(str(path))
                     current_bundle = bundle
-                if file_name.startswith('@scene:'):
-                    data=env.get_cab('BuildPlayer-'+file_name[7:])
-                    reader=None
-                    if data:
-                        objects=data.objects
-                        candidates_=objects.of_type('GameObject') if hasattr(objects,'of_type') else objects.values()
-                        for candidate in candidates_:
-                            if candidate.type.name!='GameObject':continue
-                            name=candidate.read().m_Name.lower()
-                            if name.startswith('assets/') and name.endswith('.prefab'):
-                                discovered_roots.append(('BuildPlayer-'+file_name[7:],candidate.path_id,name,bundle))
-                            if name==asset_path.lower():reader=candidate;break
-                else:
-                    # Parse only the requested serialized node, even with an old
-                    # fully indexed catalog.
-                    data=env.get_cab(file_name)
-                    reader=data.objects.get(path_id) if data and hasattr(data,'objects') else None
+                reader=env.prefab_reader(bundle,file_name,path_id,asset_path)
                 if reader is None:
                     raise ValueError('Prefab object is no longer in the indexed bundle; rebuild the catalog')
                 warnings = export_prefab(env, reader, output, uid, asset_path,signature)

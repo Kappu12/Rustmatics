@@ -1,5 +1,6 @@
 import json
 from contextlib import closing
+from types import SimpleNamespace
 import pytest
 
 from ruster.assets import catalog, worker
@@ -95,3 +96,31 @@ def test_inventory_rejects_bundle_paths_outside_install(tmp_path):
     snapshot.write_text(json.dumps([['../outside.bundle',0,0]]))
     with pytest.raises(ValueError,match='Invalid path'):
         worker.read_inventory(snapshot)
+
+
+def test_scene_scan_resumes_and_remembers_earlier_prefab_ids(tmp_path, install, monkeypatch):
+    seen = []
+    def candidate(uid):
+        return SimpleNamespace(path_id=uid, type=SimpleNamespace(name='GameObject'),
+            peek_name=lambda: seen.append(uid) or f'Assets/props/{uid}.prefab')
+    objects = {uid:candidate(uid) for uid in range(1,11)}
+
+    class Environment:
+        def __init__(self,path):pass
+        def get_cab(self,name):
+            assert name=='BuildPlayer-Props'
+            return SimpleNamespace(objects=objects)
+
+    # First request scans past a future target. The last request continues
+    # from that point, leaving the trailing two GameObjects untouched.
+    with closing(catalog.connect(tmp_path)) as db,db:
+        for uid, target in enumerate([6,3,8],1):
+            path = f'assets/props/{target}.prefab'
+            db.execute('INSERT INTO names VALUES(?,?)',(uid,path))
+            db.execute('INSERT INTO assets VALUES(?,?,?,?)',(path,'Bundles/props.bundle','@scene:Props',0))
+    exported = []
+    monkeypatch.setattr(worker,'export_prefab',lambda env,reader,*args: exported.append(reader.path_id))
+    result = worker.extract_batch(SimpleNamespace(Environment=Environment),install,tmp_path,[1,2,3])
+    assert result=={'done':3,'failures':[]}
+    assert exported==[6,3,8] and seen==list(range(1,9))
+    assert catalog.find(tmp_path,2)[2:]==('BuildPlayer-Props',3)

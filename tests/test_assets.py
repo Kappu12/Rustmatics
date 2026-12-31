@@ -81,6 +81,16 @@ def test_texture_cache_revision_changes_filename(tmp_path,monkeypatch):
     assert next(iter(first['materials'].values()))['texture']!=next(iter(second['materials'].values()))['texture']
 
 
+def test_child_transform_is_decoded_once(tmp_path,monkeypatch):
+    monkeypatch.setattr('UnityPy.helpers.MeshHelper.MeshHandler',MeshHandler)
+    root=graph()
+    child=root.read().m_Component[0].component.read().m_Children[0].deref()
+    calls=[]
+    monkeypatch.setattr(child,'read',lambda: calls.append(child.path_id) or child.data)
+    assert not export_prefab(None,root,tmp_path/'asset.json.gz',42,'assets/example.prefab')
+    assert calls==[child.path_id]
+
+
 def test_runtime_distance_flare_does_not_become_a_glowing_wall(tmp_path,monkeypatch):
     monkeypatch.setattr('UnityPy.helpers.MeshHelper.MeshHandler',MeshHandler)
     root=graph();transform=root.read().m_Component[0].component.read()
