@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 import traceback
+from .json_frame import ObjectFrame
 
 
 class BlenderMCPServer:
@@ -23,6 +24,10 @@ class BlenderMCPServer:
         # approach) could silently drop the callback - on Windows especially -
         # leaving the client blocked in recv() until its socket timeout.
         self.command_queue = queue.Queue(maxsize=64)
+        self.command_ready = threading.Event()
+        # Blender identifies callbacks by identity, including bound methods.
+        self._timer = self._drain_command_queue
+        self._last_command = 0.
         # Live client sockets, so stop() can unblock threads parked in recv().
         self._clients = set()
         self._clients_lock = threading.Lock()
@@ -55,8 +60,8 @@ class BlenderMCPServer:
 
             # start() is called from the operator, i.e. the main thread, so
             # this is the only safe place to touch bpy.app.timers.
-            if not manual_pump and not bpy.app.timers.is_registered(self._drain_command_queue):
-                bpy.app.timers.register(self._drain_command_queue, persistent=True)
+            if not manual_pump and not bpy.app.timers.is_registered(self._timer):
+                bpy.app.timers.register(self._timer, persistent=True)
 
             print(f"BlenderMCP server started on {self.host}:{self.port}")
         except Exception as e:
@@ -65,11 +70,12 @@ class BlenderMCPServer:
 
     def stop(self):
         self.running = False
+        self.command_ready.set()
 
 
         try:
-            if bpy.app.timers.is_registered(self._drain_command_queue):
-                bpy.app.timers.unregister(self._drain_command_queue)
+            if bpy.app.timers.is_registered(self._timer):
+                bpy.app.timers.unregister(self._timer)
         except Exception:
             pass
 
@@ -161,26 +167,34 @@ class BlenderMCPServer:
         if not self.running:
             return None
 
+        # Clear before draining so a concurrent enqueue cannot lose a wakeup.
+        self.command_ready.clear()
+        deadline = time.monotonic() + .008
         for _ in range(64):
             try:
-                command, client = self.command_queue.get_nowait()
+                command, reply = self.command_queue.get_nowait()
             except queue.Empty:
                 break
 
             try:
                 response = self.execute_command(command)
-                response_json = json.dumps(response)
+                response_json = json.dumps(response, separators=(',', ':'))
             except Exception as e:
                 print(f"Error executing command: {str(e)}")
                 traceback.print_exc()
                 response_json = json.dumps({"status": "error", "message": str(e)})
 
-            try:
-                client.sendall(response_json.encode('utf-8'))
-            except Exception:
-                print("Failed to send response - client disconnected")
+            # Only the handler thread waits for a slow socket. Keep all RNA
+            # access and serialization on Blender's main thread.
+            reply.put_nowait(response_json)
+            self._last_command = time.monotonic()
+            if self._last_command >= deadline:
+                break
 
-        return 0.05
+        if not self.command_queue.empty():
+            self.command_ready.set()
+            return .01
+        return .02 if time.monotonic() - self._last_command < 1. else .1
 
     def _handle_client(self, client):
         """Handle connected client"""
@@ -190,38 +204,39 @@ class BlenderMCPServer:
         client.settimeout(1.0)
         with self._clients_lock:
             self._clients.add(client)
-        buffer = b''
+        frame = ObjectFrame(1024 * 1024, 'MCP request exceeds 1 MiB')
 
         try:
             while self.running:
                 # Receive data
                 try:
-                    data = client.recv(8192)
+                    data = client.recv(65536)
                     if not data:
                         print("Client disconnected")
                         break
 
-                    buffer += data
-                    if len(buffer)>1024*1024:
-                        raise ValueError('MCP request exceeds 1 MiB')
+                    if not frame.feed(data):
+                        continue
+                    command = json.loads(frame.data)
+                    frame = ObjectFrame(1024 * 1024, 'MCP request exceeds 1 MiB')
+                    reply = queue.Queue(maxsize=1)
+                    self.command_queue.put_nowait((command, reply))
+                    self.command_ready.set()
+                    del command
+                    while self.running:
+                        try:
+                            response = reply.get(timeout=1.)
+                            break
+                        except queue.Empty:
+                            continue
+                    else:
+                        break
                     try:
-                        # Try to parse command
-                        command = json.loads(buffer.decode('utf-8'))
-                        buffer = b''
-                        if not isinstance(command,dict):
-                            raise ValueError('MCP commands must be JSON objects')
-
-                        # Hand off to the main thread. Never call
-                        # bpy.app.timers.register() from here - it is not
-                        # thread-safe and the callback can be silently lost.
-                        print(f"Queued command: {command.get('type')}")
-                        self.command_queue.put((command, client))
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        # Incomplete data, wait for more. A multi-byte UTF-8
-                        # character can land split across a recv() chunk
-                        # boundary, which fails decode() before json.loads()
-                        # ever runs - that's incomplete data too, not garbage.
-                        pass
+                        client.sendall(response.encode('utf-8'))
+                    except OSError:
+                        break  # Never reuse a partially written stream.
+                    finally:
+                        del response
                 except socket.timeout:
                     # Expected; loop round and re-check self.running.
                     continue

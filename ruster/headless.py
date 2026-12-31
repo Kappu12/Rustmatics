@@ -74,18 +74,28 @@ def configure():
 
 
 def pump(server, deadlines):
-    """Background Blender does not run app timers. Pump the actual work queues."""
-    server._drain_command_queue()
+    """Run due main-thread work and return the time until the next deadline."""
+    changed = server.command_ready.is_set()
+    if changed:
+        server._drain_command_queue()
     now = time.monotonic()
-    if now >= deadlines.get('assets', 0):
-        if app._job is not None or app._pending_asset_ids:
+    if app._job is not None or app._pending_asset_ids:
+        if now >= deadlines.get('assets', 0):
             app.poll_job()
-        deadlines['assets'] = now + .2
+            changed = True
+            deadlines['assets'] = now + .2
+    else:
+        deadlines.pop('assets', None)
     if app._visual_queue:
         app.load_visuals()
+        changed = True
+    if changed:
+        bpy.context.view_layer.update()
     if now >= deadlines.get('preview', 0):
         deadlines['preview'] = now + (live_preview.tick() or .5)
-    bpy.context.view_layer.update()
+    # CLI signals still need a bounded wait even with no active client.
+    return max(0., min(.02 if app._visual_queue else .5,
+                       min(deadlines.values()) - time.monotonic()))
 
 
 def run(project=None):
@@ -123,8 +133,10 @@ def run(project=None):
                 }), flush=True)
                 deadlines = {}
                 while not stopping and mcp_bridge.running():
-                    pump(mcp_bridge._server, deadlines)
-                    time.sleep(.02)
+                    server = mcp_bridge._server
+                    delay = pump(server, deadlines)
+                    if not stopping and server.running:
+                        server.command_ready.wait(delay)
             except KeyboardInterrupt:
                 pass
             finally:

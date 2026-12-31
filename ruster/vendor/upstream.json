@@ -11,6 +11,7 @@
     "Removed telemetry, consent prompts, third-party asset services and arbitrary code execution.",
     "Added bounded requests/queue/responses, local connection timeout, token field and socket cleanup.",
     "Added an explicit manually pumped background listener and bounded command draining for Rustmatics's headless host.",
+    "Added incremental JSON object framing, event-driven headless wakeup, time-sliced desktop dispatch and socket writes on the connection thread.",
     "Rust commands, settings, MCP tool registration and authentication are implemented outside these files."
   ]
 }

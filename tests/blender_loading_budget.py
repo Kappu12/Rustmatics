@@ -13,6 +13,38 @@ def run():
     with tempfile.TemporaryDirectory() as directory:
         os.environ['RUSTER_USER_DIR']=directory
         ruster.register();studio.new_prefab()
+        # Idle hosting sleeps until a command or maintenance deadline. A busy
+        # client gets bounded dispatch, and pending work wakes the next pump.
+        import queue
+        from types import SimpleNamespace
+        from ruster import headless
+        from ruster.vendor.blender_mcp_bridge import BlenderMCPServer
+        server = BlenderMCPServer()
+        server.running = True
+        updates = []
+        real_bpy = headless.bpy
+        headless.bpy = SimpleNamespace(context=SimpleNamespace(
+            view_layer=SimpleNamespace(update=lambda: updates.append(1))))
+        try:
+            deadlines = {'preview': time.monotonic() + 10}
+            assert headless.pump(server, deadlines) == .5 and not updates
+            def execute(command):
+                time.sleep(.01)
+                return command
+            server.execute_command = execute
+            replies = [queue.Queue(1) for _ in range(2)]
+            for index, reply in enumerate(replies):
+                server.command_queue.put((index, reply))
+            server.command_ready.set()
+            headless.pump(server, deadlines)
+            assert replies[0].get_nowait() == '0' and replies[1].empty()
+            assert server.command_ready.is_set()
+            headless.pump(server, deadlines)
+            assert replies[1].get_nowait() == '1' and not server.command_ready.is_set()
+            assert len(updates) == 2
+        finally:
+            headless.bpy = real_bpy
+            server.stop()
         records=[[wire.encode(2,0,42)] for _ in range(2000)]
         path=Path(directory)/'large.prefab';path.write_bytes(RustEditPrefab.create(records).write())
         native_attach=scene.attach_visual;native_request=app.request_assets
@@ -72,7 +104,6 @@ def run():
             for _ in range(20):construction.sync_symmetry(bpy.context.scene)
             assert not scans,'Disabled symmetry scanned the scene on dependency updates'
         finally:construction.symmetry_groups=native_groups
-        from types import SimpleNamespace
         native_bpy=app.bpy
         app.bpy=SimpleNamespace(context=SimpleNamespace(window_manager=SimpleNamespace(is_interface_locked=True)))
         queued=app._visual_queue[:]
