@@ -278,9 +278,37 @@ def link_visual(root,model):
     return True
 
 
-def attach_visual(root,force=False,prepared=False,*,transient=False):
+def apply_marker(root,marker,path,bounds,shapes):
+    if marker=='VOLUME':
+        from . import volumes
+        volumes.apply_shapes(root,path,shapes)
+    else:
+        from .core.asset_names import effect_path
+        if marker in {'HELPER','SOUND'} and effect_path(path):marker='EFFECT'
+        suffix={'TERRAIN':' (Terrain Stamp)','HELPER':' (Helper)'}
+        name_prefab(root,display_name(path)+suffix.get(marker,''))
+        root.instance_type='NONE';root.instance_collection=None
+        root['ruster_visual']=False
+        root['ruster_marker']=marker
+        root['ruster_helper_preview_version']=1
+        root['ruster_model_status']={'SOUND':'Sound effect · this prefab has no visible mesh',
+            'EFFECT':'Runtime effect · particles or audio play in Rust; this prefab has no static building mesh',
+            'TERRAIN':'Terrain stamp · modifies map terrain; this prefab has no static model',
+            'HELPER':'Rust helper · this prefab contains no static model'}[marker]
+        root.empty_display_type={'TERRAIN':'CUBE','SOUND':'SINGLE_ARROW','EFFECT':'ARROWS','HELPER':'PLAIN_AXES'}[marker]
+        root.empty_display_size=.5 if marker=='TERRAIN' else .25
+        root.show_name=True
+        if bounds:root['ruster_helper_bounds']=bounds
+    for key in ('ruster_model_error','ruster_model_error_kind'):
+        if key in root:del root[key]
+    return True
+
+
+def attach_visual(root,force=False,prepared=False,*,transient=False,markers=None):
     if root.get('ruster_visual') and not force:
         return True
+    if markers is not None and root['ruster_uid'] in markers:
+        return apply_marker(root,*markers[root['ruster_uid']])
     # Also upgrade unresolved placements restored from older saved projects.
     model_placeholder(root)
     path = cache_dir() / 'prefabs' / f"{root['ruster_uid']}.json.gz"
@@ -346,36 +374,18 @@ def attach_visual(root,force=False,prepared=False,*,transient=False):
         root['ruster_model_status']='Loading updated volume or spawner preview…'
         model_placeholder(root)
         return False
-    if asset.get('marker')=='VOLUME':
+    if asset.get('marker')=='VOLUME' or (asset.get('marker') and not asset['meshes']):
         from . import volumes
-        volumes.attach(root,asset,path.parent)
-        if 'ruster_model_error' in root:del root['ruster_model_error']
-        if 'ruster_model_error_kind' in root:del root['ruster_model_error_kind']
-        return True
-    if asset.get('marker') and not asset['meshes']:
-        marker=asset['marker']
-        from .core.asset_names import effect_path
-        if marker in {'HELPER','SOUND'} and effect_path(asset['path']):marker='EFFECT'
-        suffix={'TERRAIN':' (Terrain Stamp)','HELPER':' (Helper)'}
-        name_prefab(root,display_name(asset['path'])+suffix.get(marker,''))
-        root.instance_type='NONE';root.instance_collection=None
-        root['ruster_visual']=False
-        root['ruster_marker']=marker
-        root['ruster_helper_preview_version']=1
-        root['ruster_model_status']={'SOUND':'Sound effect · this prefab has no visible mesh',
-            'EFFECT':'Runtime effect · particles or audio play in Rust; this prefab has no static building mesh',
-            'TERRAIN':'Terrain stamp · modifies map terrain; this prefab has no static model',
-            'HELPER':'Rust helper · this prefab contains no static model'}[marker]
-        root.empty_display_type={'TERRAIN':'CUBE','SOUND':'SINGLE_ARROW','EFFECT':'ARROWS','HELPER':'PLAIN_AXES'}[marker]
-        root.empty_display_size=.5 if marker=='TERRAIN' else .25
-        root.show_name=True
-        if asset.get('helper_bounds'):root['ruster_helper_bounds']=asset['helper_bounds']
-        if 'ruster_model_error' in root:del root['ruster_model_error']
-        return True
+        shapes=volumes.collider_shapes(asset,path.parent) if asset['marker']=='VOLUME' else None
+        marker=(asset['marker'],asset['path'],asset.get('helper_bounds'),shapes)
+        if markers is not None:markers[root['ruster_uid']]=marker
+        return apply_marker(root,*marker)
     # Collection instances make the whole prefab clickable as one placement and
     # avoid creating thousands of duplicate hierarchy objects for repeated assets.
     collection = bpy.data.collections.new(collection_name)
     materials = {}
+    images = {}
+    texture_root = path.parent.resolve()
     for ident, spec in asset['materials'].items():
         name = 'Rust ' + asset_key + ' ' + hashlib.sha256(ident.encode()).hexdigest()[:16]
         # Rebuild from source rather than trusting editable legacy preview data.
@@ -392,15 +402,19 @@ def attach_visual(root,force=False,prepared=False,*,transient=False):
 
         def image_node(field,non_color=False):
             if not spec.get(field):return None
-            tex_path = (path.parent / spec[field]).resolve()
-            if tex_path.is_relative_to(path.parent.resolve()) and tex_path.exists():
+            tex_path = (texture_root / spec[field]).resolve()
+            if tex_path.is_relative_to(texture_root) and tex_path.exists():
                 color_space='Non-Color' if non_color else 'sRGB'
-                image=next((image for image in bpy.data.images if not image.library and
-                    image.filepath==str(tex_path) and image.colorspace_settings.name==color_space),None)
+                key=(str(tex_path),color_space)
+                image=images.get(key)
                 if image is None:
-                    image=bpy.data.images.load(str(tex_path),check_existing=False)
-                    image.colorspace_settings.name=color_space
-                image.pack()
+                    image=next((item for item in bpy.data.images if not item.library and
+                        item.filepath==key[0] and item.colorspace_settings.name==color_space),None)
+                    if image is None:
+                        image=bpy.data.images.load(key[0],check_existing=False)
+                        image.colorspace_settings.name=color_space
+                    image.pack()
+                    images[key]=image
                 node = mat.node_tree.nodes.new('ShaderNodeTexImage')
                 node.image = image;node.label=field
                 prefix='' if field=='texture' else field+'_'
@@ -464,9 +478,13 @@ def attach_visual(root,force=False,prepared=False,*,transient=False):
             points,coords,indices,counts=geometry.read(source)
             # Fill native arrays directly. Python tuples for every vertex/loop
             # used several times more memory than Blender's actual mesh data.
-            vertices=np.ascontiguousarray(points[:,[0,2,1]],dtype='f4')
-            loops=np.ascontiguousarray(indices[:,::-1].reshape(-1),dtype='i4')
+            # Fill the final layout directly. Advanced column indexing plus
+            # flattening would create a second full-size intermediate array.
+            vertices=np.empty(points.shape,dtype='f4')
+            vertices[:,0],vertices[:,1],vertices[:,2]=points[:,0],points[:,2],points[:,1]
+            loops=np.ascontiguousarray(indices[:,::-1],dtype='i4').reshape(-1)
             mesh.vertices.add(len(points));mesh.vertices.foreach_set('co',vertices.reshape(-1))
+            del vertices
             mesh.loops.add(len(loops));mesh.loops.foreach_set('vertex_index',loops)
             mesh.polygons.add(len(indices))
             mesh.polygons.foreach_set('loop_start',np.arange(len(indices),dtype='i4')*3)
@@ -476,6 +494,7 @@ def attach_visual(root,force=False,prepared=False,*,transient=False):
             if len(coords):
                 layer=mesh.uv_layers.new()
                 layer.data.foreach_set('uv',np.ascontiguousarray(coords[loops]).reshape(-1))
+            del points,coords,indices,loops,counts
             meshes[ident]=mesh
             continue
         faces, slots = [], []

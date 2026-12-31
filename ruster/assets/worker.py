@@ -735,7 +735,7 @@ def main():
         elif args.action == 'index':
             index(args.install, args.cache,args.rustedit)
         else:
-            ids = json.loads(Path(args.ids_file).read_text())
+            ids = args.group if args.group is not None else json.loads(Path(args.ids_file).read_text())
             extract(args.install, args.cache, ids)
     except Exception as error:
         if args.action != 'extract-group':

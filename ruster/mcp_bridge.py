@@ -135,7 +135,7 @@ def place_batch(items,group_name=None):
         prepared.append((uid,fields,desired))
     sources=mcp_building.available_sources([uid for uid,_,_ in prepared])
     collection=bpy.data.collections.get('Prefabs') or scene.new_collection('Prefabs')
-    created=[];transforms={};models={};before_group=None
+    created=[];transforms={};models={};markers={};before_group=None
     try:
         for uid,fields,desired in prepared:
             obj=scene.root_object(fields,collection);created.append(obj)
@@ -143,7 +143,7 @@ def place_batch(items,group_name=None):
             scene.name_prefab(obj,sources[uid])
             if uid in models:scene.link_visual(obj,models[uid])
             else:
-                scene.attach_visual(obj)
+                scene.attach_visual(obj,markers=markers)
                 if obj.instance_collection and obj.instance_collection.library and obj.get('ruster_visual'):
                     models[uid]=obj.instance_collection
         apply_transforms(transforms,new=True)

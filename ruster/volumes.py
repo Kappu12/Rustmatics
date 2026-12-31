@@ -29,10 +29,9 @@ def invalidate_index(*_args):
     _volume_index=None
 
 
-def attach(root, asset, base):
-    """Persist small collider descriptions so saved projects also work offline."""
+def collider_shapes(asset, base):
+    """Encode local shapes once for every placement of a source volume."""
     from .assets import geometry
-    invalidate_index()
     transforms=[]
     for node in asset['nodes']:
         parent=node['parent']
@@ -55,14 +54,24 @@ def attach(root, asset, base):
             if len(vertices)>20000 or len(faces)>40000:continue
             shape.update(vertices=[list(scene.to_blender(v)) for v in vertices], faces=[[int(i) for i in f] for f in faces])
         shapes.append(shape)
+    return json.dumps(shapes,separators=(',',':'))
+
+
+def attach(root,asset,base):
+    apply_shapes(root,asset['path'],collider_shapes(asset,base))
+
+
+def apply_shapes(root,path,shapes):
+    """Persist collider descriptions so saved projects also work offline."""
+    invalidate_index()
     root.instance_type='NONE';root.instance_collection=None
     root['ruster_visual']=False
     root['ruster_marker']='VOLUME'
-    root['ruster_volume_type']=volume_style.classify(asset['path'])
-    root['ruster_volume_shapes']=json.dumps(shapes,separators=(',',':'))
-    root['ruster_model_status']=('Volume · source collider preview' if shapes else
+    root['ruster_volume_type']=volume_style.classify(path)
+    root['ruster_volume_shapes']=shapes
+    root['ruster_model_status']=('Volume · source collider preview' if shapes!='[]' else
         'Volume · collider bounds unavailable; showing an origin marker')
-    scene.name_prefab(root,asset['path'])
+    scene.name_prefab(root,path)
     root.empty_display_type='SPHERE'
     root.show_name=False
     refresh_marker(root,bpy.context.scene.ruster_show_volumes)

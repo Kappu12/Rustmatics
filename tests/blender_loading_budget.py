@@ -70,6 +70,17 @@ def run():
             assert not app._visual_groups and app._visual_model is None
             # Distinct model types should not each walk the entire imported map.
             roots=scene.prefab_roots()
+            from ruster import preview_jobs
+            prepare=preview_jobs.prepare
+            preview_jobs.prepare=lambda *_:('ERROR','Bad preview')
+            try:
+                app.queue_visuals([42])
+                assert app.load_visuals() is not None
+                assert 0<sum(o.get('ruster_model_error')=='Bad preview' for o in roots)<=app.VISUALS_PER_TICK
+                while app._visual_queue:app.load_visuals()
+                assert all(o.get('ruster_model_error')=='Bad preview' for o in roots)
+                assert app._visual_error is None and not bpy.context.scene.ruster.busy
+            finally:preview_jobs.prepare=prepare
             for i,obj in enumerate(roots):obj['ruster_uid']=str(100+i%100)
             native_roots=scene.prefab_roots
             scans=[]

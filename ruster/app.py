@@ -30,6 +30,8 @@ _visual_uid = None
 _visual_scene = None
 _visual_groups = {}
 _visual_model = None
+_visual_markers = {}
+_visual_error = None
 VISUALS_PER_TICK = 32
 VISUAL_TIME_BUDGET = .008
 _session_dirs = []
@@ -122,9 +124,9 @@ def start_job(action, ids=None):
             '--install', str(root), '--cache', str(cache), '--parent-pid', str(os.getpid())]
     if config.get('rustedit_install'):args+=['--rustedit',config['rustedit_install']]
     if ids is not None:
-        ids_path = session_dir() / 'ids.json'
-        ids_path.write_text(json.dumps(ids))
-        args += ['--ids-file', str(ids_path)]
+        # At most 100 uint32 IDs. Don't keep an extra temp directory alive
+        # for every batch in a long editing session.
+        args += ['--group', json.dumps(ids)]
     (cache / 'progress.json').write_text(json.dumps({'state': 'STARTING'}))
     job_log = (cache / 'worker.log').open('w')
     kwargs = {'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}
@@ -278,9 +280,10 @@ def poll_job():
 
 def reset_visuals():
     """Drop all references to Blender IDs before a scene change or undo."""
-    global _visual_iterator,_visual_uid,_visual_scene,_visual_model
+    global _visual_iterator,_visual_uid,_visual_scene,_visual_model,_visual_error
     _visual_groups.clear()
-    _visual_iterator=_visual_uid=_visual_scene=_visual_model=None
+    _visual_markers.clear()
+    _visual_iterator=_visual_uid=_visual_scene=_visual_model=_visual_error=None
 
 
 def visual_objects(uid):
@@ -302,7 +305,7 @@ def visual_objects(uid):
 def load_visuals():
     # Bound repeated placements too: one UID can represent thousands of copies.
     # A single library link is indivisible, but no further copies block that tick.
-    global _visual_iterator,_visual_uid,_visual_model
+    global _visual_iterator,_visual_uid,_visual_model,_visual_error
     if bpy.context.window_manager.is_interface_locked:return .1
     state=bpy.context.scene.ruster
     if _visual_scene and _visual_scene[0]!=bpy.context.scene.as_pointer():reset_visuals()
@@ -321,37 +324,31 @@ def load_visuals():
                 state.asset_status=message
                 redraw_loading()
             return .1
-        if preparation=='ERROR':
-            preview_jobs.cancel()
-            for obj in visual_objects(uid):
-                try:
-                    if int(obj['ruster_uid'])!=uid:continue
-                    obj['ruster_model_status']='Preview preparation failed'
-                    obj['ruster_model_error']=error
-                    obj['ruster_model_error_kind']='PREVIEW'
-                except ReferenceError:continue
-            _visual_queue.pop(0)
-            if not _visual_queue:
-                reset_visuals()
-                if start_next_import():return None
-            bpy.context.scene.ruster.asset_status=error
-            bpy.context.scene.ruster.busy=bool(_visual_queue or _pending_asset_ids or _job)
-            redraw();return .05 if _visual_queue else None
         if new_type:
+            if preparation=='ERROR':preview_jobs.cancel()
+            _visual_error=error if preparation=='ERROR' else None
+            _visual_markers.clear()
             _visual_iterator=iter(visual_objects(uid))
             _visual_uid=uid;_visual_model=None
         deadline=time.perf_counter()+VISUAL_TIME_BUDGET
         for _index in range(VISUALS_PER_TICK):
+            if _index and time.perf_counter()>=deadline:break
             obj=next(_visual_iterator,None)
             if obj is None:
                 _visual_queue.pop(0);_visual_iterator=None;_visual_uid=None;_visual_model=None
+                _visual_markers.clear()
                 break
             try:
                 if int(obj['ruster_uid'])!=uid:continue
+                if _visual_error is not None:
+                    obj['ruster_model_status']='Preview preparation failed'
+                    obj['ruster_model_error']=_visual_error
+                    obj['ruster_model_error_kind']='PREVIEW'
+                    continue
                 if _visual_model is not None:
                     loaded=scene.link_visual(obj,_visual_model)
                 else:
-                    loaded=scene.attach_visual(obj,force=True,prepared=True)
+                    loaded=scene.attach_visual(obj,force=True,prepared=True,markers=_visual_markers)
                     if loaded and obj.get('ruster_visual'):_visual_model=obj.instance_collection
                 if loaded and not obj.get('ruster_marker'):
                     if not obj.get('ruster_spawner_preview'):obj['ruster_model_status']='Model loaded'
@@ -371,12 +368,15 @@ def load_visuals():
                 obj['ruster_model_status']='Model loading failed'
                 obj['ruster_model_error']=str(error)
                 bpy.context.scene.ruster.asset_status = f'Could not load {obj.name}: {error}'
-            if time.perf_counter()>=deadline:break
+    failure=_visual_error
     if not _visual_queue:
         reset_visuals()
         if start_next_import():return None
     state.busy=bool(_visual_queue or _pending_asset_ids or _job is not None)
-    if _visual_queue and _job is None:
+    if failure and _job is None:
+        state.asset_status=failure
+        state.asset_progress_known=False
+    elif _visual_queue and _job is None:
         state.asset_status=f'Linking original models · {len(_visual_queue):,} asset types remaining'
         state.asset_progress_known=False
     elif not state.busy:
@@ -387,7 +387,7 @@ def load_visuals():
         state.asset_progress_known=False
     if not _visual_queue:redraw()
     elif new_type:redraw_loading()
-    return .05 if _visual_queue else None
+    return .016 if _visual_queue else None
 
 
 def queue_visuals(ids):
@@ -935,7 +935,8 @@ class RUSTER_OT_place(bpy.types.Operator):
             fields = wire.replace(fields, 3, 2, wire.set_vector(None, scene.to_unity(context.scene.cursor.location)))
             fields = wire.replace(fields, 5, 2, wire.set_vector(None, (1.,1.,1.)))
             collection = bpy.data.collections.get('Prefabs') or scene.new_collection('Prefabs')
-            first=context.scene.ruster.mode=='PREFAB' and not any(root.get('ruster_visual') for root in scene.prefab_roots())
+            first=context.scene.ruster.mode=='PREFAB' and not any(
+                root.get('ruster_visual') for root in context.scene.objects if root.get('ruster_kind')=='PREFAB')
             obj = scene.root_object(fields, collection)
             if first:obj['ruster_frame_on_load']=True
             scene.name_prefab(obj,found[0])

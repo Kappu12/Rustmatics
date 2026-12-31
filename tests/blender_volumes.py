@@ -113,6 +113,21 @@ def run():
             app._visual_queue=[5];app.load_visuals()
             assert requests==[[5]],'Failed cache upgrades must not retry forever'
         finally:app.request_assets=native_request
+        # A long run of the same volume must build collider data only once.
+        copies=[scene.root_object([wire.encode(2,0,1)],bpy.context.scene.collection) for _ in range(70)]
+        native_shapes=volumes.collider_shapes
+        calls=[]
+        def counted(*args):
+            calls.append(1)
+            return native_shapes(*args)
+        volumes.collider_shapes=counted
+        try:
+            app.queue_visuals([1])
+            while app._visual_queue:app.load_visuals()
+            assert calls==[1] and not app._visual_markers
+            assert all(obj.get('ruster_marker')=='VOLUME' for obj in copies)
+            assert len({obj['ruster_volume_shapes'] for obj in copies})==1
+        finally:volumes.collider_shapes=native_shapes
         ruster.unregister()
     print('RUSTER_VOLUMES_OK',flush=True)
 

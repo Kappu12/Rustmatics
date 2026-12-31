@@ -25,6 +25,7 @@ def run():
         asset['meshes']['mesh']=geometry.write(mesh_path,source_mesh['vertices'],[[0,0],[1,0],[0,1]],source_mesh['submeshes'])
         asset['meshes']['mesh']['buffer']='meshes/fixture.mesh.gz'
         asset['materials']['mat'].update(texture='textures/test.png',metallic_gloss_texture='textures/test.png',
+            emission_texture='textures/test.png',
             emission=[0,1.0353,1.498,1],alpha_blend=True,color=[0,.97,1,.75],gloss_map_scale=.7)
         (cache/'42.json.gz').write_bytes(gzip.compress(json.dumps(asset).encode()))
         root=scene.root_object([wire.encode(2,0,42)],bpy.context.scene.collection)
@@ -42,6 +43,7 @@ def run():
         assert bsdf.inputs['Alpha'].is_linked
         textures={node.label:node for node in mat.node_tree.nodes if node.type=='TEX_IMAGE'}
         assert textures['texture'].image.colorspace_settings.name=='sRGB'
+        assert textures['texture'].image==textures['emission_texture'].image
         assert textures['metallic_gloss_texture'].image.colorspace_settings.name=='Non-Color'
         assert all(node.image.packed_file for node in textures.values())
         assert mat.node_tree.nodes.active==textures['texture'],'Solid preview selected a mask instead of the base texture'

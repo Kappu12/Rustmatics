@@ -109,6 +109,9 @@ def clone_arrays(objects,count,offset,rotation,bridge,anchor=None):
                 bridge.set_transform(root,list(location),[math.degrees(v) for v in rot.to_euler('XYZ')],list(scale),batch=transforms)
                 roots.append(root)
         bridge.apply_transforms(transforms,new=True)
+        # Native arrays and Shift+D transfer selection to the copies. MCP
+        # callers wrap this operation in preserved_selection().
+        placement.select(roots)
         return roots,n*count
     except Exception:
         for obj in reversed(created):bpy.data.objects.remove(obj,do_unlink=True)
