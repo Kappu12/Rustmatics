@@ -13,7 +13,7 @@ from mathutils import Euler,Matrix,Vector
 from . import app,scene,placement,mcp_building
 from .core import wire
 
-READ={'get_objects_info','get_prefabs_details','get_selection','get_export_formats','get_io_settings'}
+READ={'get_objects_info','get_prefabs_details','get_selection','get_export_formats','get_io_settings','get_prefab_inventory'}
 EDIT={'select_objects','duplicate_objects','delete_objects','array_objects','align_objects','snap_objects_to_plane',
       'export_prefab','import_prefab','export_models','import_map_prefabs','set_io_settings'}
 MAX_NEW=2000
@@ -44,6 +44,42 @@ def list_objects(server,p,bridge):
     page=objects[offset:offset+limit]
     return {'total':len(objects),'objects':mcp_building.object_infos(server,page,bridge,with_bounds,compact=compact),
         'next_offset':offset+limit if offset+limit<len(objects) else None}
+
+
+def prefab_inventory(limit=50, offset=0, needs_attention_only=False):
+    """Summarize repeated assets in one scene pass. Resolve only the requested page."""
+    from .assets import catalog
+    from .loading import model_state, pending_ids
+    mcp_building.bounded_int(limit,1,100,'Limit')
+    mcp_building.bounded_int(offset,0,2**31-1,'Offset')
+    if type(needs_attention_only)!=bool:raise ValueError('needs_attention_only must be boolean')
+    pending=pending_ids()
+    groups={}
+    total=0
+    for obj in bpy.context.scene.objects:
+        if obj.get('ruster_kind')!='PREFAB':continue
+        uid=int(obj['ruster_uid'])
+        if uid not in groups:
+            groups[uid]={'id':uid,'count':0,'states':{},'example':obj.name}
+        group=groups[uid]
+        state=model_state(obj,pending)
+        states=group['states']
+        if state in ('MISSING','ISSUE') and 'ISSUE' not in states:
+            group['example']=obj.name
+            if state=='ISSUE':group['error']=str(obj.get('ruster_model_error',''))[:256]
+        states[state]=states.get(state,0)+1
+        group['count']+=1
+        total+=1
+    rows=sorted((g for g in groups.values() if not needs_attention_only or
+                 'MISSING' in g['states'] or 'ISSUE' in g['states']),
+                key=lambda g:(-g['count'],g['id']))
+    page=rows[offset:offset+limit]
+    sources=catalog.find_many(scene.cache_dir(),[g['id'] for g in page])
+    for group in page:
+        source=sources.get(group['id'])
+        group.update(path=source[0] if source else None,available=bool(source and source[1]))
+    return {'placements':total,'unique_ids':len(groups),'matching_ids':len(rows),'prefabs':page,
+            'next_offset':offset+limit if offset+limit<len(rows) else None}
 
 
 def trees(roots):
@@ -179,6 +215,7 @@ def io_settings(name,bridge):
 
 
 def dispatch(server,kind,p,bridge):
+    if kind=='get_prefab_inventory':return prefab_inventory(**p)
     if kind=='get_objects_info':
         objects=mcp_building.object_names(p['names'],bridge)
         include=p.get('include_bounds',True)

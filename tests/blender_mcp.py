@@ -140,6 +140,17 @@ def run():
         group=batch['group']['name'];children=[o['name'] for o in batch['objects']]
         assert batch['group']['kind']=='GROUP' and len(batch['group']['children'])==2
         assert batch['group']['world_bounds']['dimensions'][0]>=5
+        issue=bpy.data.objects[children[0]]
+        issue['ruster_model_error']='Texture warning'
+        try:
+            inventory=call('get_prefab_inventory',needs_attention_only=True)
+            assert inventory['placements']==3 and inventory['unique_ids']==inventory['matching_ids']==1
+            row=inventory['prefabs'][0]
+            assert row['count']==3 and row['states']=={'READY':2,'ISSUE':1}
+            assert row['path']==path and row['example']==issue.name and row['error']=='Texture warning'
+            assert server.execute_command({'token':server.token,'type':'get_prefab_inventory','params':{'limit':101}})['status']=='error'
+        finally:del issue['ruster_model_error']
+        assert not call('get_prefab_inventory',needs_attention_only=True)['prefabs']
         old=[bpy.data.objects[n].matrix_world.copy() for n in children]
         failed=server.execute_command({'token':server.token,'type':'transform_objects','params':{'transforms':[{'name':children[0],'position':[9,0,20]},{'name':children[1],'scale':[0,1,1]}]}})
         assert failed['status']=='error' and all(bpy.data.objects[n].matrix_world==m for n,m in zip(children,old)),'Batch transforms did not roll back'

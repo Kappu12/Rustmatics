@@ -19,7 +19,7 @@ _server=None
 _loading=False
 _classes=[]
 # These reads leave selection alone even when an input or cached model is invalid.
-SELECTION_FREE_READS={'ping','get_editor_status','get_prefab_details','get_prefabs_details',
+SELECTION_FREE_READS={'ping','get_editor_status','get_prefab_details','get_prefabs_details','get_prefab_inventory',
     'search_prefabs','list_prefab_categories','list_objects','list_map_objects','get_objects_info','get_object_info'}
 HEADLESS_UNAVAILABLE={'get_viewport_image','get_viewport_state','set_viewport_state','focus_view','undo','redo'}
 

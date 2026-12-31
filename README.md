@@ -125,6 +125,18 @@ The copied configuration uses the application's Python and `mcp_server.py` entry
 
 Start an automation session by reading `ruster://guide/building` and calling `get_editor_status`. Tools can search the local catalog, request models, place and transform prefabs, organize groups, inspect the viewport, and export compositions. They operate on whole placements while preserving the original assets.
 
+For large builds, start with `get_prefab_inventory()`. Each row groups all copies
+of one prefab ID and gives its local availability, preview states and an example
+placement. Use `needs_attention_only=True` to find missing previews and warnings.
+For a closer look, pass the row's ID to `list_objects(prefab_id=…, compact=True)`.
+
+Batch up to 100 placements with `place_prefabs` or 200 transforms with
+`transform_objects`. Both accept `compact=True` to skip bounds and return short
+object records. During loading, poll `get_editor_status(compact=True)` for queue
+progress. For desktop reviews, frame the selection with `focus_view` and use
+`get_viewport_image(width=640)` for a 640 × 360 check. Omit the width for the
+full 1280 × 720 image. Review more than one angle before duplicating a module.
+
 Project tools expose the current path and unsaved state, recent projects, and
 `open_project`/`new_project`. Save current work first; discarding changes requires
 `discard_unsaved=True`. An active preview stays running across project switches

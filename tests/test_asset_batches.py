@@ -98,6 +98,20 @@ def test_inventory_rejects_bundle_paths_outside_install(tmp_path):
         worker.read_inventory(snapshot)
 
 
+def test_extract_cli_accepts_bounded_id_list_without_session_files(monkeypatch, tmp_path, install):
+    import sys
+    from ruster.core import process_limits
+    monkeypatch.setattr(process_limits,'protect_process',lambda *_:None)
+    calls=[]
+    monkeypatch.setattr(worker,'extract',lambda root,cache,ids:calls.append(ids))
+    ids=[*range(1,100),4294967295]
+    monkeypatch.setattr(sys,'argv',['worker.py','extract','--install',str(install),
+                                  '--cache',str(tmp_path),'--group',json.dumps(ids)])
+    monkeypatch.setenv('OPENBLAS_NUM_THREADS','1')
+    monkeypatch.setenv('OMP_NUM_THREADS','1')
+    assert worker.main()==0 and calls==[ids]
+
+
 def test_scene_scan_resumes_and_remembers_earlier_prefab_ids(tmp_path, install, monkeypatch):
     seen = []
     def candidate(uid):

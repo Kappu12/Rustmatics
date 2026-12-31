@@ -194,6 +194,12 @@ def get_editor_status(compact:bool=False)->dict:
 
 
 @mcp.tool(annotations=READ)
+def get_prefab_inventory(limit:int=50,offset:int=0,needs_attention_only:bool=False)->dict:
+    """Summarize the open scene by prefab ID, most used first. Page 1–100 IDs with paths, local availability, placement counts, preview states and an example name. needs_attention_only filters to IDs with MISSING or ISSUE placements. Totals cover the whole scene. Follow next_offset."""
+    return command('get_prefab_inventory',limit=limit,offset=offset,needs_attention_only=needs_attention_only)
+
+
+@mcp.tool(annotations=READ)
 def list_prefab_categories(limit:int=100,offset:int=0)->dict:
     """Discover catalog category paths and prefab counts. Page 1–200 categories; pass a path to search_prefabs(category=...)."""
     return command('list_prefab_categories',limit=limit,offset=offset)
@@ -272,7 +278,7 @@ BUILDING_GUIDE="""Rustmatics prefab authoring workflow
 3. get_prefab_details/get_prefabs_details inspect original cached model dimensions and enclosing bounds. request_prefab_assets queues up to 100 real IDs; poll get_editor_status(compact=True) until busy is false, then retry details. No full-engine scan is needed.
 4. Coordinates are world XYZ metres, Z up. Rotation is XYZ Euler degrees; scale is a finite nonzero factor. Ground is an authoring plane at Z=0. snap_objects_to_plane moves true loaded model bottoms to a plane. align_objects uses MIN/CENTER/MAX bounds on X/Y/Z; omitted target uses the first object's bound.
 5. Compose whole prefabs using atomic place_prefabs (up to 100) and transform_objects (up to 200). Groups preserve world transforms. Select parent groups OR descendants per batch. Prefer uniform group scale to avoid shear. Original meshes/materials remain linked and read-only.
-6. list_objects/get_selection paginate lightweight metadata. include_bounds opts into model world bounds; get_objects_info batches up to 200 objects, get_prefabs_details up to 20 IDs. For list_objects, place_prefabs and transform_objects, compact=True skips bounds and returns only names, kinds, prefab IDs, parents, world positions and visual_loaded. Child and mutation names are capped at 200; list_objects locates more without returning huge groups.
+6. Start with get_prefab_inventory for counts and example names by ID. Use needs_attention_only=True to locate missing previews or reported issues. Follow up with list_objects(prefab_id=..., compact=True) to locate copies. get_objects_info batches up to 200 objects with optional bounds. get_prefabs_details accepts up to 20 IDs. compact=True on list_objects, place_prefabs and transform_objects skips bounds and returns names, kinds, prefab IDs, parents, world positions and visual_loaded.
 7. duplicate_objects makes one translated copy. array_objects makes count NEW copies using per-step world offset and XYZ rotation about the chosen roots' mean origin. Requests roll back on failure and allow at most 2000 new prefab placements/4000 hierarchy objects. delete_objects validates all targets before deletion. Undo/redo also affects manual edits.
 8. focus_view frames native axes, OBLIQUE, or explicit XYZ rotation_degrees without transforming models. get_viewport_image defaults to a clean 1280x720 image. Use width=640 for quick checks. Set include_overlays=True to show guides. Viewport/render settings are restored after capture. Bounds enclose render geometry, not collision shapes; they do not certify server gameplay.
 9. export_prefab writes RustEdit 2 .asset or legacy .prefab according to the destination extension. Legacy import_prefab and .prefab re-export preserve supported imported metadata. get_io_settings/set_io_settings expose only verified EXISTING imported IO scalar fields; wiring creation is unsupported. export_assembly uses explicit world origin when supplied, otherwise the single selected group's pivot or the mean placement position. import_assembly supports 2000 placements and preserves its requested position as group pivot. get_export_formats lists available GLB/FBX/OBJ and other model exporters; export_models uses bounded disposable copies and preserves source scene and selection.
@@ -314,7 +320,7 @@ def build_rust_composition(description:str)->str:
 @mcp.prompt()
 def audit_rust_composition()->str:
     """Inspect a prefab composition for concrete export and original-asset issues without changes."""
-    return 'Read ruster://guide/design and ruster://guide/building. Inspect status, paginate list_objects, inspect relevant original model details/world bounds and validate_map. Report concrete issues and names. Do not modify or overwrite files.'
+    return 'Read ruster://guide/design and ruster://guide/building. Inspect status and get_prefab_inventory, then use list_objects filtered by prefab_id, inspect relevant original model details/world bounds and validate_map. Report concrete issues and names. Do not modify or overwrite files.'
 
 
 @mcp.tool(annotations=READ)

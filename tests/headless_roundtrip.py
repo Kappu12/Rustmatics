@@ -104,6 +104,14 @@ async def exercise(profile, directory):
                 assert time.monotonic() < deadline, status
                 await asyncio.sleep(.1)
             assert status['visible_prefabs'] == 2, status
+            inventory = await call('get_prefab_inventory', limit=1)
+            assert inventory['placements'] == inventory['unique_ids'] == 2
+            assert inventory['next_offset'] == 1
+            first = inventory['prefabs'][0]
+            assert first['id'] == 123456 and first['states'] == {'READY': 1} and first['available']
+            last = await call('get_prefab_inventory', limit=1, offset=inventory['next_offset'])
+            assert last['prefabs'][0]['id'] == 234567 and last['next_offset'] is None
+            assert not (await call('get_prefab_inventory', needs_attention_only=True))['prefabs']
             assert {'get_viewport_image', 'undo'} <= set(status['unavailable_tools'])
             assert 'undo/redo' not in status['capabilities']
             for name in status['unavailable_tools']:

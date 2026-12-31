@@ -29,6 +29,7 @@ def test_real_stdio_mcp_handshake_and_tool_schema(tmp_path,monkeypatch):
                 listing=await session.list_tools();tools={tool.name:tool for tool in listing.tools}
                 assert 'execute_code' not in tools
                 assert tools['get_scene_info'].annotations.readOnlyHint
+                assert tools['get_prefab_inventory'].annotations.readOnlyHint
                 assert tools['get_ground_status'].annotations.readOnlyHint
                 assert tools['get_project_status'].annotations.readOnlyHint
                 assert tools['get_live_preview_status'].annotations.readOnlyHint

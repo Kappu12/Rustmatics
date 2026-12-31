@@ -1081,9 +1081,9 @@ class RUSTER_OT_select_model_status(bpy.types.Operator):
     bl_description='Select the placements needing model loading or attention'
     status:EnumProperty(items=[('MISSING','Not Loaded',''),('ISSUE','With Issues','')])
     def execute(self,context):
-        from .loading import model_state
+        from .loading import model_state,pending_ids
         from .placement import select
-        pending=_pending_asset_ids|_job_ids|set(_visual_queue)|_import_ids.keys()
+        pending=pending_ids()
         objects=[obj for obj in scene.prefab_roots() if model_state(obj,pending)==self.status]
         select(objects)
         self.report({'INFO'},f'{len(objects):,} placements selected')

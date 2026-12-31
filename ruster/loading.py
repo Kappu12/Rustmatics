@@ -25,9 +25,13 @@ def model_state(obj,pending):
     return 'READY' if obj.get('ruster_visual') else 'MISSING'
 
 
-def model_summary():
+def pending_ids():
     from . import app
-    pending=app._pending_asset_ids|app._job_ids|set(app._visual_queue)|app._import_ids.keys()
+    return app._pending_asset_ids|app._job_ids|set(app._visual_queue)|app._import_ids.keys()
+
+
+def model_summary():
+    pending=pending_ids()
     counts=dict.fromkeys(('READY','LOADING','MISSING','ISSUE','HELPER'),0)
     for obj in scene.prefab_roots():counts[model_state(obj,pending)]+=1
     return counts

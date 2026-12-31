@@ -67,6 +67,29 @@ reads placements only. Use the original `.ruster` project to capture native grou
    For Word use `export_project_report(path)`. MCP output paths must be absolute
    and files are replaced only with `overwrite=True`.
 
+### Inspect a large composition
+
+1. Use `get_prefab_inventory(limit=50)` to summarize the scene in order of
+   placement count. Follow `next_offset` until it is null. Each row has a
+   numeric `id`, a catalog path when known, a placement count, a sample name
+   and counts by preview state. A packed project can have ready models even
+   when its local catalog is unavailable.
+2. Use `get_prefab_inventory(needs_attention_only=True)` to narrow the results
+   to IDs with missing models or reported issues. `HELPER` includes volumes
+   and other markers that have no static model. Request available missing
+   IDs together with `request_prefab_assets`, up to 100 per call.
+3. While loading, call `get_editor_status(compact=True)` for progress and queue
+   counts. Check `busy` before requesting another batch. Once idle, inspect
+   the inventory again for failures. The full status includes project and
+   preview diagnostics and costs more on large saved scenes.
+4. Use `list_objects(prefab_id=…, compact=True)` to locate instances, then
+   request bounds for specific names with `get_objects_info`. For batch edits,
+   `place_prefabs` and `transform_objects` also accept `compact=True`.
+
+The host waits for commands between maintenance deadlines. A queued command
+wakes it immediately. Asset conversion, model linking and preview synchronization
+continue on their own schedules.
+
 Headless mode has no interactive viewport, viewport captures, or undo/redo.
 Use bounds, transforms, validation and saved checkpoints. Use the desktop
 editor for visual review, or export loaded models with `export_models` and
