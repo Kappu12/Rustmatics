@@ -32,6 +32,7 @@ _visual_groups = {}
 _visual_model = None
 _visual_markers = {}
 _visual_error = None
+_frame_request = None
 VISUALS_PER_TICK = 32
 VISUAL_TIME_BUDGET = .008
 _session_dirs = []
@@ -454,9 +455,28 @@ def request_missing_visuals(objects, *, batch_import=None):
     if ids:request_assets(ids)
 
 
+def view_pose(area):
+    view=area.spaces.active.region_3d
+    return (view.view_perspective,tuple(view.view_location),tuple(view.view_rotation),view.view_distance)
+
+
+def request_first_frame(obj):
+    """Keep only value snapshots. A later manual or MCP camera move takes priority."""
+    global _frame_request
+    if bpy.app.background:return
+    poses={area.as_pointer():view_pose(area) for window in bpy.context.window_manager.windows
+           if window.scene==bpy.context.scene for area in window.screen.areas if area.type=='VIEW_3D'}
+    _frame_request=(obj.session_uid,poses)
+    obj['ruster_frame_on_load']=True
+
+
 def frame_first_model(obj):
+    global _frame_request
     if not obj.get('ruster_frame_on_load'):return
     del obj['ruster_frame_on_load']
+    if not _frame_request or _frame_request[0]!=obj.session_uid:return
+    poses=_frame_request[1]
+    _frame_request=None
     if bpy.app.background or not obj.get('ruster_visual') or bpy.context.view_layer.objects.active!=obj or not obj.select_get():return
     if any(operator.bl_idname.startswith('TRANSFORM_OT_')
            for window in bpy.context.window_manager.windows for operator in window.modal_operators):return
@@ -464,7 +484,7 @@ def frame_first_model(obj):
     for window in bpy.context.window_manager.windows:
         if window.scene!=bpy.context.scene:continue
         for area in window.screen.areas:
-            if area.type!='VIEW_3D':continue
+            if area.type!='VIEW_3D' or poses.get(area.as_pointer())!=view_pose(area):continue
             region=next((region for region in area.regions if region.type=='WINDOW'),None)
             if region:
                 with bpy.context.temp_override(window=window,area=area,region=region):
@@ -938,7 +958,7 @@ class RUSTER_OT_place(bpy.types.Operator):
             first=context.scene.ruster.mode=='PREFAB' and not any(
                 root.get('ruster_visual') for root in context.scene.objects if root.get('ruster_kind')=='PREFAB')
             obj = scene.root_object(fields, collection)
-            if first:obj['ruster_frame_on_load']=True
+            if first:request_first_frame(obj)
             scene.name_prefab(obj,found[0])
             scene.attach_visual(obj)
             from .construction import add_symmetry
@@ -1092,6 +1112,8 @@ class RUSTER_OT_select_model_status(bpy.types.Operator):
 
 @persistent
 def before_scene_replace(_dummy):
+    global _frame_request
+    _frame_request=None
     reset_visuals()
 
 

@@ -97,6 +97,8 @@ def perform():
         space.region_3d.view_distance = 25
     elif stage == 2:
         if bpy.context.scene.ruster.busy:return .1
+        view = state['area'].spaces.active.region_3d
+        assert abs(view.view_distance-25)<.001 and view.view_location.length<.001, 'Model loading moved a manually framed view'
         with at_view():bpy.ops.ed.undo()
         assert not scene.prefab_roots(), 'Placement was not a single undo step'
     elif stage == 3:
