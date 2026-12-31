@@ -5,6 +5,7 @@ only its asset scene and required serialized dependencies through UnityPy.
 Unity shaders/behaviours are not executed.
 """
 import argparse
+from contextlib import closing
 import gzip
 import hashlib
 import json
@@ -20,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 if os.environ.get('RUSTER_PYTHON_MODULES'):
     sys.path.insert(0, os.environ['RUSTER_PYTHON_MODULES'])
 
-from ruster.assets.catalog import connect, find, parse_lookup, parse_manifest
+from ruster.assets.catalog import connect, find_many, parse_lookup, parse_manifest
 from ruster.assets import CONVERTER_VERSION
 from ruster.core.settings import validate_install
 from ruster.core.project import atomic_write
@@ -454,6 +455,39 @@ def bundle_inventory(root):
 EXTRACTION_GROUP_SIZE = 8
 
 
+def read_inventory(path):
+    rows = [tuple(row) for row in json.loads(Path(path).read_text())]
+    if any(Path(name).anchor or '..' in Path(name).parts for name, _, _ in rows):
+        raise ValueError('Invalid path in bundle inventory')
+    return rows
+
+
+def catalog_revision(cache, inventory):
+    with closing(connect(cache)) as db:
+        source=db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='catalog_metadata'").fetchone()
+        catalog_source=db.execute('SELECT value FROM catalog_metadata').fetchall() if source else []
+    return hashlib.sha256(repr((catalog_source,inventory)).encode()).hexdigest()
+
+
+def model_revision(path, asset_path, catalog_signature):
+    from ruster.core.asset_categories import is_volume
+    from ruster.core.spawn_previews import preview
+    stat = path.stat()
+    signature = f'{CONVERTER_VERSION}:{stat.st_size}:{stat.st_mtime_ns}:{catalog_signature}'
+    if is_volume(asset_path):signature+=':volumes-1'
+    if preview(asset_path):signature+=':spawner-preview-1'
+    if '/light_fixtures/' in asset_path:signature+=':render-effects-1'
+    return signature
+
+
+def model_current(target, uid, signature):
+    try:
+        return ((target/f'{uid}.json.gz').is_file() and
+                (target/f'{uid}.stamp').read_bytes() == signature.encode())
+    except OSError:
+        return False
+
+
 def extract_one(install, cache, uid, inventory=None):
     return extract_group(install, cache, [uid], inventory)
 
@@ -462,13 +496,9 @@ def extract_group(install, cache, ids, inventory=None, *, offset=0, total=None):
     from ruster.assets.streaming import streamed_bundles
     if not 1 <= len(ids) <= EXTRACTION_GROUP_SIZE:
         raise ValueError('Invalid extraction group size')
-    selected=set()
-    for uid in ids:
-        entry=find(cache,uid)
-        if entry and entry[2] and entry[2].startswith('@scene:'):
-            selected.add('buildplayer-'+entry[2][7:].lower())
-    with streamed_bundles(lambda name: name.lower() in selected or name.lower().endswith(('.ress','.resource')),
-                          skip_containers=True) as UnityPy:
+    # The first .objects access loads a scene. Resource streams only need
+    # seek/read and should never be sniffed or buffered until actually used.
+    with streamed_bundles(lambda _name: False, skip_containers=True) as UnityPy:
         return extract_batch(UnityPy, install, cache, ids, inventory, offset=offset, total=total)
 
 
@@ -481,10 +511,7 @@ def extract_batch(UnityPy, install, cache, ids, inventory=None, *, offset=0, tot
     current_bundle, env = None, None
     if inventory is None:
         inventory = bundle_inventory(root)
-    with connect(cache) as db:
-        source=db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='catalog_metadata'").fetchone()
-        catalog_source=db.execute('SELECT value FROM catalog_metadata').fetchall() if source else []
-        catalog_signature=hashlib.sha256(repr((catalog_source,inventory)).encode()).hexdigest()
+    catalog_signature=catalog_revision(cache,inventory)
     from ruster.assets import locations
     cab_bundles=locations.prepare(cache,catalog_signature)
     discovered_cabs={};discovered_roots=[]
@@ -493,13 +520,11 @@ def extract_batch(UnityPy, install, cache, ids, inventory=None, *, offset=0, tot
     class LocalEnvironment(UnityPy.Environment):
         def resolve_prefab(self,guid):
             from ruster.assets.references import guid_path
-            from contextlib import closing
             asset_path=guid_path(self,cache,root,guid)
             if not asset_path:return None
             return self.resolve_asset_path(asset_path)
 
         def resolve_asset_path(self,asset_path):
-            from contextlib import closing
             with closing(connect(cache)) as db:
                 entry=db.execute('SELECT bundle,file,path_id FROM assets WHERE path=? COLLATE NOCASE',(asset_path,)).fetchone()
             if not entry:return None
@@ -553,8 +578,9 @@ def extract_batch(UnityPy, install, cache, ids, inventory=None, *, offset=0, tot
             return None
     # Group by bundle to avoid reloading it for every prefab in the same batch.
     jobs = []
+    entries = find_many(cache, ids)
     for uid in sorted(set(ids)):
-        entry = find(cache, uid)
+        entry = entries.get(uid)
         if entry and entry[1]:
             jobs.append((entry[1], uid, entry))
         else:
@@ -563,18 +589,10 @@ def extract_batch(UnityPy, install, cache, ids, inventory=None, *, offset=0, tot
         status(cache, state='EXTRACTING', current=offset+index, total=total or len(ids), item=asset_path)
         try:
             path = root / bundle
-            stat = path.stat()
-            signature = f'{CONVERTER_VERSION}:{stat.st_size}:{stat.st_mtime_ns}:{catalog_signature}'
-            from ruster.core.asset_categories import is_volume
-            if is_volume(asset_path):signature+=':volumes-1'
-            from ruster.core.spawn_previews import preview
-            if preview(asset_path):signature+=':spawner-preview-1'
-            # Backward-compatible preview correction; invalidate light caches
-            # on request without requiring the running editor to restart.
-            if '/light_fixtures/' in asset_path:signature+=':render-effects-1'
+            signature = model_revision(path,asset_path,catalog_signature)
             stamp = target / f'{uid}.stamp'
             output = target / f'{uid}.json.gz'
-            if not (output.exists() and stamp.exists() and stamp.read_text() == signature):
+            if not model_current(target,uid,signature):
                 if bundle != current_bundle:
                     env = LocalEnvironment(str(path))
                     current_bundle = bundle
@@ -622,19 +640,39 @@ def extract(install, cache, ids):
     cache.mkdir(parents=True, exist_ok=True)
     failures, done = [], 0
     ids = sorted(set(ids))
-    # Amortize Python startup, bundle inventory and scene decoding across a
-    # small group. Keep the existing process memory limit and timeout. If a
-    # process dies, isolate the offending model without losing its neighbours.
+    # One inventory per request, including retries. Check the same revision
+    # used by the converter before paying to launch a UnityPy subprocess.
+    root = validate_install(install)
+    inventory = bundle_inventory(root)
+    revision = catalog_revision(cache, inventory)
+    entries = find_many(cache, ids)
+    pending = []
+    for uid in ids:
+        entry = entries.get(uid)
+        if entry and entry[1]:
+            try:
+                signature = model_revision(root/entry[1], entry[0], revision)
+                if model_current(cache/'prefabs', uid, signature):
+                    done += 1
+                    continue
+            except OSError:
+                pass  # The worker reports missing bundles per model.
+        pending.append(uid)
+    # Keep process memory and timeout limits. Isolate a failing model without
+    # losing its neighbours or duplicating completed work.
     with TemporaryDirectory(prefix='asset-report-', dir=cache) as directory:
+        snapshot = Path(directory)/'bundles.json'
+        if pending:
+            snapshot.write_text(json.dumps(inventory))
         def run_group(group, offset):
             nonlocal done
             report = Path(directory) / f'{offset}-{len(group)}.json'
-            entry = find(cache, group[0])
+            entry = entries.get(group[0])
             status(cache, state='EXTRACTING', current=offset, total=len(ids),
                    item=entry[0] if entry else str(group[0]))
             try:
                 run_child('extract-group', install, cache, group=json.dumps(group,separators=(',',':')),
-                          offset=offset, total=len(ids), report=report)
+                          offset=offset, total=len(ids), report=report, inventory=snapshot)
                 result = json.loads(report.read_text())
                 failures.extend(result['failures'])
                 done += result['done']
@@ -646,8 +684,9 @@ def extract(install, cache, ids):
                 run_group(group[:middle],offset)
                 run_group(group[middle:],offset+middle)
 
-        for offset in range(0,len(ids),EXTRACTION_GROUP_SIZE):
-            run_group(ids[offset:offset+EXTRACTION_GROUP_SIZE],offset)
+        cached = done
+        for offset in range(0,len(pending),EXTRACTION_GROUP_SIZE):
+            run_group(pending[offset:offset+EXTRACTION_GROUP_SIZE],cached+offset)
     atomic_write(cache / 'asset-report.json', json.dumps(failures, indent=2).encode())
     status(cache, state='READY', extracted=done, failures=len(failures), current=len(ids), total=len(ids))
 
@@ -664,6 +703,7 @@ def main():
     parser.add_argument('--bundle')
     parser.add_argument('--uid', type=int)
     parser.add_argument('--use-thumbnail-inventory', action='store_true')
+    parser.add_argument('--inventory',type=Path)
     parser.add_argument('--report')
     parser.add_argument('--rustedit')
     parser.add_argument('--parent-pid', type=int)
@@ -678,14 +718,13 @@ def main():
         if args.action == 'index-bundle':
             index_bundle(args.install, args.cache, args.bundle)
         elif args.action == 'extract-group':
-            result = extract_group(args.install,args.cache,args.group,offset=args.offset,total=args.total)
+            inventory = read_inventory(args.inventory) if args.inventory else None
+            result = extract_group(args.install,args.cache,args.group,inventory,offset=args.offset,total=args.total)
             atomic_write(args.report,json.dumps(result).encode())
         elif args.action == 'extract-one':
             inventory = None
             if args.use_thumbnail_inventory:
-                inventory = [tuple(row) for row in json.loads((Path(args.cache)/'bundles.json').read_text())]
-                if any(Path(name).anchor or '..' in Path(name).parts for name, _, _ in inventory):
-                    raise ValueError('Invalid path in thumbnail bundle inventory')
+                inventory = read_inventory(Path(args.cache)/'bundles.json')
             result = extract_one(args.install, args.cache, args.uid, inventory)
             atomic_write(args.report, json.dumps(result).encode())
         elif args.action == 'index':
