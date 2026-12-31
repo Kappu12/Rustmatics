@@ -168,6 +168,50 @@ def run():
         terrain=bpy.context.active_object
         assert terrain.get('ruster_marker')=='TERRAIN' and terrain.name=='canyon 1 (Terrain Stamp)'
         assert 'no static model' in terrain['ruster_model_status'] and app._job is None
+        # Foreground work wakes exactly one timer and ends when drained.
+        from ruster import thumbnails
+        from unittest.mock import patch
+        was_busy=state.busy
+        state.busy=False
+        thumbnails.refresh()
+        try:
+            thumbnails._pending.clear()
+            thumbnails.request(100)
+            thumbnails.request(100)
+            thumbnails.request(101)
+            assert bpy.app.timers.is_registered(thumbnails.tick)
+            with patch.object(thumbnails, '_prepare') as prepare, patch.object(thumbnails, '_scanner', None), \
+                 patch.object(thumbnails, 'time') as clock:
+                clock.monotonic.return_value=1
+                assert thumbnails.tick() is None
+                assert [call.args[1] for call in prepare.call_args_list] == ['100','101']
+                bpy.app.timers.unregister(thumbnails.tick)
+                thumbnails.request(100)
+                assert not bpy.app.timers.is_registered(thumbnails.tick)
+                thumbnails.converted(100)
+                assert bpy.app.timers.is_registered(thumbnails.tick)
+            # A slow image decode must not discard the remainder of an index
+            # batch. Existing generated icons take precedence over library PNGs.
+            from unittest.mock import MagicMock
+            icons=MagicMock()
+            icons.load.return_value.icon_size=(24,24)
+            with patch.object(thumbnails, '_library', scene.cache_dir()), \
+                 patch.object(thumbnails, '_library_icons', icons), \
+                 patch.object(thumbnails, '_previews', {'101':object()}), \
+                 patch.object(thumbnails, '_check_install_at', float('inf')), \
+                 patch.object(thumbnails.thumbnail_library, 'ready_since', return_value=[(1,100),(2,101),(3,102)]) as reads, \
+                 patch.object(thumbnails, 'time') as clock, patch.object(app, 'redraw_loading') as redraw:
+                clock.monotonic.side_effect=range(10)
+                for cursor in (1,2,3):
+                    thumbnails._poll_library()
+                    assert thumbnails._library_cursor==cursor
+                assert reads.call_count==1 and redraw.call_count==2
+                assert [call.args[0] for call in icons.load.call_args_list]==['100','102']
+        finally:
+            thumbnails.unregister()
+            state.busy=was_busy
+        assert not bpy.app.timers.is_registered(thumbnails.tick)
+        assert not thumbnails._library_rows and not thumbnails._library_cursor
         from ruster import browser
         calls=[];native_page=catalog.page
         catalog.page=lambda *args,**kwargs:calls.append(1) or native_page(*args,**kwargs)

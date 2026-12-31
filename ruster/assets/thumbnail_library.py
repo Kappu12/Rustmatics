@@ -63,6 +63,7 @@ def render_one(cache, scratch, folder, install, blender, uid, bundle):
         model = json.load(stream)
     if not model.get('meshes') or model.get('marker') == 'VOLUME':
         return 'empty'
+    del model  # Blender reads the same model in its own process.
     target = folder/f'{uid}.png'
     cmd = [str(blender), '-b', '--factory-startup', '-t', '1', '--disable-autoexec',
            '--python-exit-code', '1', '--python', str(Path(__file__).with_name('thumbnail_worker.py')),

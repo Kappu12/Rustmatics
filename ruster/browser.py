@@ -145,6 +145,7 @@ class RUSTER_OT_load_thumbnail(bpy.types.Operator):
         except ValueError:
             self.report({'ERROR'},'Invalid prefab ID')
             return {'CANCELLED'}
+        thumbnails.request(uid)
         if (scene.cache_dir()/'prefabs'/f'{uid}.json.gz').is_file():
             thumbnails.converted(uid)
         elif not app.request_assets([uid]):

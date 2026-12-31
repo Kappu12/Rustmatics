@@ -1,4 +1,5 @@
 """Local images shared by native Add search, the sidebar, and prefab details."""
+from collections import deque, OrderedDict
 import os
 import sqlite3
 from pathlib import Path
@@ -16,7 +17,7 @@ from .core import palettes, settings
 
 _previews = None
 _scanner = None
-_pending = {}
+_pending = OrderedDict()
 _checked = set()
 _job = None
 _folder = Path('thumbnails') / str(THUMBNAIL_SIZE)
@@ -24,14 +25,23 @@ _library = None
 _library_icons = None
 _library_process = None
 _library_cursor = 0
+_library_rows = deque()
 _check_install_at = 0.
 _next_pass = 0.
+
+
+def _wake():
+    # Stop the foreground timer completely while the browser is idle.
+    if not bpy.app.timers.is_registered(tick):
+        bpy.app.timers.register(tick, first_interval=.03, persistent=True)
 
 
 def request(uid):
     """Only visible sidebar rows, inspected, or recently used prefabs need renders."""
     key = str(uid)
     if _previews is not None and key not in _checked:
+        if not _pending:
+            _wake()
         _pending[key] = None
 
 
@@ -69,6 +79,7 @@ def _close_library():
         _library_icons = None
     _library = None
     _library_cursor = 0
+    _library_rows.clear()
     _next_pass = _check_install_at = 0.
 
 
@@ -111,21 +122,30 @@ def _poll_library():
                 _library_process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
                                                     stderr=subprocess.STDOUT, creationflags=flags)
     if _library:
-        rows = thumbnail_library.ready_since(_library, _library_cursor, 12)
-        for seq, uid in rows:
-            _library_cursor = seq
+        # Amortize SQLite opens without keeping a transaction or file handle
+        # across ticks. Retain the unread tail when PNG decoding uses the slice.
+        if not _library_rows:
+            _library_rows.extend(thumbnail_library.ready_since(_library, _library_cursor, 128))
+        has_batch = bool(_library_rows)
+        changed = False
+        while _library_rows:
+            _library_cursor, uid = _library_rows.popleft()
             key = str(uid)
-            if key in _library_icons:
-                del _library_icons[key]
-            image = _library_icons.load(key, str(_library/f'{uid}.png'), 'IMAGE')
-            if not image.icon_size[0]:
-                del _library_icons[key]
+            if key not in _previews:
+                if key in _library_icons:
+                    del _library_icons[key]
+                image = _library_icons.load(key, str(_library/f'{uid}.png'), 'IMAGE')
+                if not image.icon_size[0]:
+                    del _library_icons[key]
+                changed = True
             if time.monotonic() - now >= .004:
                 break
-        if rows:
+        if changed:
             app.redraw_loading()
+        if has_batch:
             return .05
-    return 1.
+    # A companion editor may still publish new PNGs while our worker sleeps.
+    return 1. if _library_process is not None else 5.
 
 
 def preload_library():
@@ -145,6 +165,8 @@ def _load(key, path):
         # otherwise keep Blender's loading glyph until the next popup redraw.
         if key.isdecimal() and not preview.icon_size[0]:
             del _previews[key]
+        elif _library_icons is not None and key in _library_icons:
+            del _library_icons[key]
     except (OSError, RuntimeError):
         pass
 
@@ -194,6 +216,7 @@ def refresh():
     _scanner = _index(rustedit_root(config.get('rustedit_install')), scene.cache_dir())
     _checked.clear()
     _pending.clear()
+    _wake()
     for uid in palettes.recent_ids(config) + palettes.favorite_ids(config):
         request(uid)
 
@@ -245,11 +268,12 @@ def tick():
         if _current(cache, uid, target):
             _load(uid, target)
             app.redraw_loading()
+    if not _pending:
+        return None
     if bpy.context.scene.ruster.busy:
         return .5
     while _pending and _job is None:
-        uid = next(iter(_pending))
-        del _pending[uid]
+        uid, _ = _pending.popitem(last=False)
         _checked.add(uid)
         try:
             _prepare(cache, uid)
@@ -261,13 +285,12 @@ def tick():
             pass
         if time.monotonic() >= deadline:
             return .05
-    return .5
+    return .3 if _job is not None else None
 
 
 def register():
     if not bpy.app.background:
         refresh()
-        bpy.app.timers.register(tick, first_interval=.1, persistent=True)
         bpy.app.timers.register(preload_library, first_interval=2., persistent=True)
 
 
