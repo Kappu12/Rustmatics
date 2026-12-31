@@ -3,7 +3,7 @@ from contextlib import closing
 from pathlib import PurePosixPath
 
 from . import catalog
-from ..core.asset_categories import GROUPS, sql_case
+from ..core.asset_categories import GROUPS
 from ..core.asset_names import IO_SEARCH_ORDER, display_name, menu_label
 
 
@@ -19,15 +19,22 @@ def build(cache, favorites):
     hidden_sql = '('+' OR '.join('n.path LIKE ?' for _pattern in hidden_patterns)+')'
     entries = []
     with closing(catalog.read_connection(cache)) as db:
-        cursor = db.execute('SELECT n.uid,n.path,'+catalog.AVAILABLE+','+sql_case()+','+hidden_sql+' FROM names n', hidden_patterns)
+        cursor = db.execute('SELECT n.uid,n.path,'+catalog.AVAILABLE+',ruster_category(n.path),'+hidden_sql+' FROM names n '
+                            'ORDER BY n.path COLLATE NOCASE,n.uid', hidden_patterns)
         while rows := cursor.fetchmany(256):
             for uid, source, available, category, hidden in rows:
                 name = display_name(source)
-                stem = PurePosixPath(source).stem.casefold()
-                rank = IO_SEARCH_ORDER.index(stem) if '/ioslothandles/' in source.casefold() and stem in IO_SEARCH_ORDER else None
+                # Only IO handles have extra search aliases. Reuse the
+                # display label for every other asset, including spawners.
+                label, rank = name, None
+                if '/ioslothandles/' in source.casefold():
+                    label = menu_label(source)
+                    stem = PurePosixPath(source).stem.casefold()
+                    if stem in IO_SEARCH_ORDER:
+                        rank = IO_SEARCH_ORDER.index(stem)
                 weight = 1000-rank*50 if rank is not None else (20 if uid in favorites else 0)
                 icon = 'SOLO_ON' if uid in favorites else 'MESH_CUBE' if available else 'QUESTION'
-                item = (str(uid), menu_label(source), source, weight, icon)
+                item = (str(uid), label, source, weight, icon)
                 entries.append(((uid not in favorites, name.casefold(), uid), item, category, hidden))
             yield
     # Close the read transaction before sorting; a background catalog refresh

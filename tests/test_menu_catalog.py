@@ -65,3 +65,21 @@ def test_partial_index_can_be_cancelled_without_leaving_a_database_lock(tmp_path
         writer.execute('INSERT INTO names VALUES(?,?)', (1001, 'assets/props/new.prefab'))
         writer.commit()
     assert finish(menu_catalog.build(tmp_path, set()))['']['total'] == 1001
+
+def test_category_rules_keep_literal_underscores_and_volume_precedence(tmp_path):
+    paths = [
+        'ASSETS/MONUMENT/SAFEZONE_spawn.PREFAB',
+        'assets/prefabs/modding/volumes_and_triggers/box.prefab',
+        'assets/prefabs/modding/volumesXandXtriggers/box.prefab',
+        'assets/prefabs/monument/other/trigger/a.prefab',
+        'assets/prefabs/props/prevent_building_big.prefab',
+        'assets/prefabs/props/preventXbuilding_big.prefab',
+        'assets/prefabs/props/prevent_building.prefab.old',
+    ]
+    with closing(catalog.connect(tmp_path)) as db, db:
+        db.executemany('INSERT INTO names VALUES(?,?)', enumerate(paths))
+    from ruster.core.asset_categories import is_volume
+    assert {i for i, path in enumerate(paths) if is_volume(path)} == {0, 1, 3, 4}
+    assert {row[0] for row in catalog.search(tmp_path, category='@VOLUMES')} == {0, 1, 3, 4}
+    assert {row[0] for row in catalog.search(tmp_path, category='@PROPS')} == {5, 6}
+    assert {row[0] for row in catalog.search(tmp_path, category='@DEVELOPMENT')} == {2}

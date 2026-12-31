@@ -1,4 +1,7 @@
 """Broad Rust asset categories shared by SQL filtering and the Add menu."""
+import re
+
+
 GROUPS = (
     ('MONUMENTS', 'Monuments', ('%/monument/%', '%/monuments/%', '%/radtown/%')),
     ('NATURE', 'Nature & Rocks', ('%/nature/%', '%/autospawn/%', '%/vegetation/%', '%/trees/%', '%/rocks/%', '%/cliffs/%')),
@@ -31,20 +34,33 @@ GROUPS = (
 LABELS = {key: label for key, label, _ in GROUPS}
 
 
+def _compile_patterns(patterns):
+    # SQLite LIKE ignores ASCII case. A leading/trailing % is implicit
+    # in search(), while an internal % must match arbitrary characters.
+    def expression(pattern):
+        start = '' if pattern.startswith('%') else '^'
+        end = '' if pattern.endswith('%') else r'\Z'
+        return start + re.escape(pattern.strip('%')).replace('%', '.*') + end
+
+    return re.compile('|'.join(map(expression, patterns)), re.DOTALL)
+
+
+# Volumes in monument/development directories take precedence. Hidden
+# assets also belong to a primary group, so keep that filter separate.
+_RULES = {key: _compile_patterns(patterns)
+          for key, _label, patterns in sorted(GROUPS, key=lambda group: group[0] != 'VOLUMES')
+          if patterns and key != 'HIDDEN'}
+
+
 def is_volume(path):
     """Use the same bounded path rules as the browser, never every collider."""
-    from fnmatch import fnmatchcase
-    patterns = next(patterns for key, _label, patterns in GROUPS if key == 'VOLUMES')
-    return any(fnmatchcase(path.lower(), pattern.replace('%', '*')) for pattern in patterns)
+    return bool(_RULES['VOLUMES'].search(path.lower()))
 
 
-def sql_case(column='n.path'):
-    from .wire import FormatError
-    if column not in ('n.path', 'path'):raise FormatError('Invalid category column')
-    parts = []
-    # A volume in a monument/development directory still belongs to Volumes.
-    for key, _label, patterns in sorted(GROUPS, key=lambda group: group[0] != 'VOLUMES'):
-        if patterns and key!='HIDDEN':
-            parts.append('WHEN (' + ' OR '.join(column + " LIKE '" + p.replace('_', '\\_') + "' ESCAPE char(92)" for p in patterns)
-                         + ") THEN '" + key + "'")
-    return 'CASE ' + ' '.join(parts) + " ELSE 'OTHER' END"
+def category_for_path(path):
+    """One deterministic SQLite callback instead of dozens of LIKE tests per row."""
+    path = path.lower()
+    for key, pattern in _RULES.items():
+        if pattern.search(path):
+            return key
+    return 'OTHER'

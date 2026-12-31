@@ -1,6 +1,5 @@
 from pathlib import Path
 import sqlite3
-import re
 from contextlib import closing
 
 
@@ -32,7 +31,7 @@ HELPER_PATTERNS=('%/sound/%','%/sounds/%','%/sfx/%','%/effects/%','%/fx/%',
 
 def filters(query='',category='',favorites=None,available_only=False,include_helpers=True):
     from ruster.core.asset_names import alias_paths
-    tokens=re.split(r'\s+',query.strip()) if query.strip() else ['']
+    tokens=query.split()
     conditions=[];args=[]
     for token in tokens:
         token=token.strip('()')
@@ -42,7 +41,7 @@ def filters(query='',category='',favorites=None,available_only=False,include_hel
                           ["ruster_display_name(n.path) LIKE ? ESCAPE char(92)"])+')')
         args.extend(['%'+literal(token)+'%',*aliases,'%'+literal(token.casefold())+'%'])
     if category:
-        from ruster.core.asset_categories import GROUPS, LABELS, sql_case
+        from ruster.core.asset_categories import GROUPS, LABELS
         if category.startswith('@'):
             if category[1:] not in LABELS:raise ValueError('Unknown Rust prefab category')
             if category=='@HIDDEN':
@@ -50,7 +49,7 @@ def filters(query='',category='',favorites=None,available_only=False,include_hel
                 conditions.append('('+' OR '.join('n.path LIKE ?' for _ in patterns)+')')
                 args.extend(patterns)
             elif category!='@ALL_ASSETS':
-                conditions.append(sql_case()+'=?');args.append(category[1:])
+                conditions.append('ruster_category(n.path)=?');args.append(category[1:])
         else:
             conditions.append("n.path LIKE ? ESCAPE char(92)")
             args.append(literal(category.rstrip('/')+'/')+'%')
@@ -63,13 +62,15 @@ def filters(query='',category='',favorites=None,available_only=False,include_hel
     if not include_helpers and category not in ('@EFFECTS','@GAMEPLAY','@VOLUMES','@HIDDEN','@ALL_ASSETS'):
         conditions.append('NOT ('+' OR '.join('n.path LIKE ?' for _ in HELPER_PATTERNS)+')')
         args.extend(HELPER_PATTERNS)
-    return ' AND '.join(conditions),args
+    return ' AND '.join(conditions) or '1',args
 
 
 def read_connection(cache):
     from ruster.core.asset_names import search_name
+    from ruster.core.asset_categories import category_for_path
     db=sqlite3.connect((Path(cache)/'catalog.sqlite3').resolve().as_uri()+'?mode=ro',uri=True,timeout=1)
     db.create_function('ruster_display_name',1,search_name,deterministic=True)
+    db.create_function('ruster_category',1,category_for_path,deterministic=True)
     return db
 
 
@@ -97,10 +98,18 @@ def page(cache,query='',page_index=0,page_size=12,category='',favorites=None,ava
     where,args=filters(query,category,favorites,available_only,include_helpers)
     with closing(read_connection(cache)) as db:
         db.execute('BEGIN')
-        total=db.execute('SELECT COUNT(*) FROM names n WHERE '+where,args).fetchone()[0]
+        # Scan in path order for locality when probing the assets index.
+        # UID order otherwise jumps randomly between pages of both tables.
+        if available_only and favorites is None:
+            count_sql = ('SELECT COUNT(*) FROM (SELECT 1 FROM names n WHERE '+where+
+                         ' ORDER BY n.path COLLATE NOCASE,n.uid)')
+        else:
+            count_sql = 'SELECT COUNT(*) FROM names n' + (' WHERE '+where if where != '1' else '')
+        total=db.execute(count_sql,args).fetchone()[0]
         pages=(total+page_size-1)//page_size
         current=min(max(0,page_index),max(0,pages-1))
-        return {'rows':rows(db,where,args,page_size,current*page_size,query),'total':total,'page':current,'pages':pages}
+        matches=rows(db,where,args,page_size,current*page_size,query) if total else []
+        return {'rows':matches,'total':total,'page':current,'pages':pages}
 
 
 def categories(cache):

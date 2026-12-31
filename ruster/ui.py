@@ -149,9 +149,10 @@ class RUSTER_PT_prefabs(MapPanel,bpy.types.Panel):
         row.prop(state,'include_helpers',text='Hidden Assets',toggle=True)
         layout.operator('ruster.clear_prefab_filters',text='Reset Filters',icon=I['refresh'])
         from .core import settings,palettes
-        favorites=set(palettes.favorite_ids(settings.load()))
+        config=settings.load()
+        favorites=set(palettes.favorite_ids(config))
         try:
-            result=browser.prefab_page(state)
+            result=browser.prefab_page(state,config)
             matches=result['rows']
         except Exception as error:
             wrapped(layout,context,'Could not read the asset catalog: '+str(error),icon='error')
@@ -161,7 +162,7 @@ class RUSTER_PT_prefabs(MapPanel,bpy.types.Panel):
             if not (scene.cache_dir()/'catalog.sqlite3').is_file():
                 wrapped(layout,context,'Load your Rust assets to browse prefabs.',icon='info')
                 action(layout,'ruster.assets')
-            elif state.recent_only and not palettes.recent_ids(settings.load()):
+            elif state.recent_only and not palettes.recent_ids(config):
                 wrapped(layout,context,'No recently used prefabs yet. Placed prefabs appear here automatically.',icon='info')
             elif state.favorites_only and not favorites:
                 wrapped(layout,context,'No favorites yet. Use the star beside a prefab to save it here.',icon='info')

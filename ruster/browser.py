@@ -1,33 +1,40 @@
 """Native prefab catalog filters and persistent favorite palettes."""
-import zlib
 import sqlite3
 import bpy
 from bpy.props import StringProperty,EnumProperty
 from . import scene
 from .assets import catalog
 from .core import settings,palettes
+from .core.asset_categories import GROUPS
 
 _classes=[]
 PAGE_SIZE=12
-_category_key=None
-_category_history=[]
-_category_items=[('ALL','All Categories','',0)]
+# Static RNA enum strings must outlive Blender callbacks. Categories
+# depend only on GROUPS, so a redraw never has to stat the catalog here.
+_category_items=[('ALL','All Categories','',0)]+[
+    ('@'+key,label,'',index+1) for index,(key,label,_patterns) in enumerate(GROUPS)]
 _page_cache={}
 
 
-def prefab_page(state):
+def prefab_page(state,config=None):
     """UI redraws reuse a page until its filters or the catalog actually change."""
-    path=scene.cache_dir()/'catalog.sqlite3'
-    stat=path.stat() if path.exists() else None
-    config=settings.load()
+    cache=scene.cache_dir()
+    path=cache/'catalog.sqlite3'
+    try:
+        stat=path.stat()
+        revision=(stat.st_mtime_ns,stat.st_size,stat.st_ino)
+    except FileNotFoundError:
+        revision=None
+    if config is None and (state.favorites_only or state.recent_only):
+        config=settings.load()
     favorites=tuple(palettes.favorite_ids(config)) if state.favorites_only else None
     recent=tuple(palettes.recent_ids(config)) if state.recent_only else None
-    key=(str(path),stat.st_mtime_ns if stat else 0,stat.st_size if stat else 0,
+    key=(str(path),revision,
          state.query,state.query_page,state.category,favorites,recent,state.available_only,state.include_helpers)
     if key not in _page_cache:
         allowed=favorites
         if recent is not None:allowed=tuple(uid for uid in recent if favorites is None or uid in favorites)
-        result=catalog.page(scene.cache_dir(),state.query,page_size=palettes.MAX_RECENT if recent is not None else PAGE_SIZE,
+        result=catalog.page(cache,state.query,page_size=palettes.MAX_RECENT if recent is not None else PAGE_SIZE,
             page_index=0 if recent is not None else state.query_page,category='' if state.category=='ALL' else state.category,
             favorites=allowed,available_only=state.available_only,include_helpers=state.include_helpers)
         if recent is not None:
@@ -49,19 +56,6 @@ def prefab_description(uid,action):
 
 
 def category_items(_state,_context):
-    global _category_key,_category_items
-    path=scene.cache_dir()/'catalog.sqlite3'
-    key=(str(path),path.stat().st_mtime_ns if path.exists() else 0)
-    if key!=_category_key:
-        try:
-            from .core.asset_categories import GROUPS
-            items=[('ALL','All Categories','',0)]+[('@'+key,label,'',index+1)
-                for index,(key,label,_patterns) in enumerate(GROUPS)]
-            if items!=_category_items:
-                _category_history.append(_category_items)  # RNA may retain callback string references.
-                _category_items=items
-            _category_key=key
-        except (OSError,ValueError,sqlite3.Error):pass
     return _category_items
 
 
@@ -202,8 +196,6 @@ def register():
 
 
 def unregister():
-    global _category_key
-    _category_key=None
     _page_cache.clear()
     for cls in reversed(_classes):bpy.utils.unregister_class(cls)
     _classes.clear()
