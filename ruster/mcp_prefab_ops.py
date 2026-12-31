@@ -1,6 +1,7 @@
 """Bounded whole-prefab authoring commands; original linked models stay read-only."""
 import base64
 from contextlib import contextmanager
+from itertools import chain
 import math
 import os
 import tempfile
@@ -33,12 +34,15 @@ def list_objects(server,p,bridge):
     query=p.get('query','');uid=p.get('prefab_id');kind=p.get('kind','');with_bounds=p.get('include_bounds',False)
     if not isinstance(query,str) or len(query)>256 or kind not in {'','PREFAB','GROUP'}:raise ValueError('Invalid object filter')
     if type(with_bounds)!=bool:raise ValueError('include_bounds must be boolean')
-    if uid is not None:mcp_building.bounded_int(uid,0,0xffffffff,'Prefab ID')
+    if uid is not None:uid=str(mcp_building.bounded_int(uid,0,0xffffffff,'Prefab ID'))
+    compact=mcp_building.compact_mode(p)
+    if compact and with_bounds:raise ValueError('Use compact=false for world bounds')
+    query=query.casefold()
     objects=sorted((o for o in bpy.context.scene.objects if o.get('ruster_kind') in {'PREFAB','GROUP'}
-        and query.casefold() in o.name.casefold() and (not kind or o.get('ruster_kind')==kind)
-        and (uid is None or o.get('ruster_uid')==str(uid))),key=lambda o:o.name)
-    hierarchy=mcp_building.hierarchy();cache={}
-    return {'total':len(objects),'objects':[bridge.object_info(server,o.name,with_bounds,hierarchy,cache) for o in objects[offset:offset+limit]],
+        and (not query or query in o.name.casefold()) and (not kind or o.get('ruster_kind')==kind)
+        and (uid is None or o.get('ruster_uid')==uid)),key=lambda o:o.name)
+    page=objects[offset:offset+limit]
+    return {'total':len(objects),'objects':mcp_building.object_infos(server,page,bridge,with_bounds,compact=compact),
         'next_offset':offset+limit if offset+limit<len(objects) else None}
 
 
@@ -58,6 +62,18 @@ def prefabs_in(objects):
     return [o for tree in trees(objects) for o in tree if o.get('ruster_kind')=='PREFAB']
 
 
+def first_collections(originals):
+    # Match users_collection[0] order without copying every collection's
+    # membership for every object. Master scene collections come last.
+    owners={}
+    for collection in chain(bpy.data.collections,(s.collection for s in bpy.data.scenes)):
+        for obj in collection.objects:
+            if obj in originals:
+                owners.setdefault(obj,collection)
+                if len(owners)==len(originals):return owners
+    raise ValueError('A source object has no collection')
+
+
 def clone_arrays(objects,count,offset,rotation,bridge,anchor=None):
     from .construction import clear_copy_link
     source_trees=trees(objects)
@@ -69,7 +85,8 @@ def clone_arrays(objects,count,offset,rotation,bridge,anchor=None):
     if any(scene.matrix_has_shear(matrix) or any(not math.isfinite(v) for row in matrix for v in row) for matrix in originals.values()):
         raise ValueError('Source hierarchy contains shear, zero scale or an invalid transform')
     anchor=Vector(anchor) if anchor is not None else sum((originals[o].translation for o in objects),Vector())/len(objects)
-    created=[];roots=[];texts=[]
+    collections=first_collections(originals)
+    created=[];roots=[];texts=[];transforms={}
     try:
         for index in range(1,count+1):
             rotate=Euler(tuple(math.radians(v)*index for v in rotation),'XYZ').to_matrix().to_4x4()
@@ -77,21 +94,21 @@ def clone_arrays(objects,count,offset,rotation,bridge,anchor=None):
             for source_tree in source_trees:
                 copies={}
                 for obj in source_tree:
-                    copy=obj.copy();created.append(copy);obj.users_collection[0].objects.link(copy);copies[obj]=copy
+                    copy=obj.copy();created.append(copy);collections[obj].objects.link(copy);copies[obj]=copy
                     copy['ruster_instance']=uuid.uuid4().hex
                     clear_copy_link(copy)
                     if obj.get('ruster_prefab_source'):
                         text=bpy.data.texts.get(obj['ruster_prefab_source'])
                         if not text:raise ValueError('Imported prefab source metadata is missing')
                         text=text.copy();texts.append(text);copy['ruster_prefab_source']=text.name
+                # Object.copy preserves local channels and parent inverse.
                 for obj,copy in copies.items():
-                    copy.parent=copies.get(obj.parent,obj.parent);copy.matrix_world=originals[obj]
-                bpy.context.view_layer.update()
+                    if obj.parent in copies:copy.parent=copies[obj.parent]
                 root=copies[source_tree[0]];desired=delta@originals[source_tree[0]]
                 location,rot,scale=desired.decompose()
-                bridge.set_transform(root,list(location),[math.degrees(v) for v in rot.to_euler('XYZ')],list(scale))
+                bridge.set_transform(root,list(location),[math.degrees(v) for v in rot.to_euler('XYZ')],list(scale),batch=transforms)
                 roots.append(root)
-        placement.select(roots)
+        bridge.apply_transforms(transforms,new=True)
         return roots,n*count
     except Exception:
         for obj in reversed(created):bpy.data.objects.remove(obj,do_unlink=True)
@@ -110,14 +127,11 @@ def align(objects,axis,mode,target,bridge):
     if any(box is None for box in boxes):raise ValueError('Load original model geometry for every target before bounds alignment')
     def coordinate(box):return (box['min'][index]+box['max'][index])/2 if mode=='CENTER' else box['min' if mode=='MIN' else 'max'][index]
     target=coordinate(boxes[0]) if target is None else bridge.vector([target,0,0],'Alignment target')[0]
-    before={obj:placement.transform_state(obj) for obj in objects}
-    try:
-        for obj,box in zip(objects,boxes):
-            pos=obj.matrix_world.translation.copy();pos[index]+=target-coordinate(box)
-            bridge.set_transform(obj,position=list(pos))
-    except Exception:
-        for obj,state in before.items():placement.restore_transform(obj,state)
-        bpy.context.view_layer.update();raise
+    transforms={}
+    for obj,box in zip(objects,boxes):
+        pos=obj.matrix_world.translation.copy();pos[index]+=target-coordinate(box)
+        bridge.set_transform(obj,position=list(pos),batch=transforms)
+    bridge.apply_transforms(transforms)
     return target
 
 
@@ -166,18 +180,17 @@ def dispatch(server,kind,p,bridge):
         objects=mcp_building.object_names(p['names'],bridge)
         include=p.get('include_bounds',True)
         if type(include)!=bool:raise ValueError('include_bounds must be boolean')
-        hierarchy=mcp_building.hierarchy();cache={}
-        return {'objects':[bridge.object_info(server,o.name,include,hierarchy,cache) for o in objects]}
+        return {'objects':mcp_building.object_infos(server,objects,bridge,include)}
     if kind=='get_prefabs_details':
         ids=p['uids']
         if not isinstance(ids,list) or not 1<=len(ids)<=20:raise ValueError('Provide 1–20 prefab IDs')
-        return {'prefabs':[mcp_building.details(uid) for uid in ids]}
+        return {'prefabs':mcp_building.batch_details(ids)}
     if kind=='get_selection':
         objects=[o for o in bpy.context.selected_objects if o.get('ruster_kind') in {'PREFAB','GROUP'}]
         limit=mcp_building.bounded_int(p.get('limit',100),1,200,'Limit');offset=mcp_building.bounded_int(p.get('offset',0),0,2**31-1,'Offset')
-        objects.sort(key=lambda o:o.name);hierarchy=mcp_building.hierarchy()
+        objects.sort(key=lambda o:o.name)
         return {'total':len(objects),'active':bpy.context.object.name if bpy.context.object else None,
-            'objects':[bridge.object_info(server,o.name,False,hierarchy) for o in objects[offset:offset+limit]],
+            'objects':mcp_building.object_infos(server,objects[offset:offset+limit],bridge,False),
             'next_offset':offset+limit if offset+limit<len(objects) else None}
     if kind=='get_export_formats':
         from importlib.util import find_spec

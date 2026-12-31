@@ -1,10 +1,9 @@
 """Typed AI composition tools; all geometry remains original Rust prefab data."""
 import base64
-from contextlib import closing
+from functools import lru_cache
 import gzip
 import json
 import math
-import sqlite3
 from pathlib import Path
 import tempfile
 import bpy
@@ -48,7 +47,9 @@ def bounds(points):
 
 def hierarchy():
     children={}
-    for obj in bpy.context.scene.objects:children.setdefault(obj.parent,[]).append(obj)
+    for obj in bpy.context.scene.objects:
+        parent=obj.parent
+        if parent is not None:children.setdefault(parent,[]).append(obj)
     return children
 
 
@@ -57,7 +58,10 @@ def object_bounds(obj,children=None,cache=None):
     # Object.children's repeated whole-scene scans on large imported groups.
     children=hierarchy() if children is None else children
     cache={} if cache is None else cache
-    pending=[(obj,False)];transforms={}
+    # Original model transforms recur across placements of the same linked
+    # library. Keep them within this read so undo and scene loads stay safe.
+    transforms=cache.setdefault('model_transforms',{})
+    pending=[(obj,False)]
     while pending:
         root,visited=pending.pop()
         if root in cache:continue
@@ -83,19 +87,52 @@ def object_bounds(obj,children=None,cache=None):
     return cache[obj]
 
 
-def object_infos(server,objects,bridge,include_bounds=True):
+def compact_mode(params):
+    compact=params.get('compact',False)
+    if type(compact)!=bool:raise ValueError('compact must be boolean')
+    return compact
+
+
+def object_infos(server,objects,bridge,include_bounds=True,*,compact=False):
+    if compact:
+        return [{'name':obj.name,'kind':obj.get('ruster_kind'),'prefab_id':obj.get('ruster_uid'),
+                 'parent':obj.parent.name if obj.parent else None,'position':list(obj.matrix_world.translation),
+                 'visual_loaded':bool(obj.get('ruster_visual'))} for obj in objects]
+    if not objects:return []
     children=hierarchy();cache={}
     return [bridge.object_info(server,obj.name,include_bounds,children,cache) for obj in objects]
 
 
-def details(uid):
-    bounded_int(uid,0,0xffffffff,'Prefab ID')
-    found=catalog.find(scene.cache_dir(),uid)
+def available_sources(ids):
+    for uid in ids:bounded_int(uid,0,0xffffffff,'Prefab ID')
+    rows=catalog.find_many(scene.cache_dir(),ids)
+    for uid in ids:
+        if uid not in rows or not rows[uid][1]:raise ValueError(f'Prefab {uid} is unavailable in the local Rust catalog')
+    return {uid:row[0] for uid,row in rows.items()}
+
+
+def batch_details(ids):
+    for uid in ids:bounded_int(uid,0,0xffffffff,'Prefab ID')
+    cache=scene.cache_dir()
+    rows=catalog.find_many(cache,ids)
+    results={uid:details(uid,rows.get(uid),cache) for uid in dict.fromkeys(ids)}
+    return [results[uid] for uid in ids]
+
+
+@lru_cache(maxsize=2048)
+def mesh_bounds(path,mtime_ns,size,inode):
+    # Retain only six coordinates per buffer, never a mesh or Blender object.
+    # A rewritten or atomically replaced file gets a fresh cache key.
+    from .assets import geometry
+    return geometry.bounds(path)
+
+
+def details(uid,found,cache):
     if not found:raise ValueError('Prefab ID is not in the local catalog; search_prefabs first')
     result={'id':uid,'path':found[0],'available':bool(found[1]),'geometry_read_only':True,'cached':False,'local_bounds':None}
-    path=scene.cache_dir()/'prefabs'/f'{uid}.json.gz'
+    path=cache/'prefabs'/f'{uid}.json.gz'
     if not path.is_file():
-        result['next_step']='Call request_prefab_assets, then poll get_editor_status and retry get_prefab_details.';return result
+        result['next_step']='Call request_prefab_assets, then poll get_editor_status(compact=True) and retry get_prefab_details.';return result
     with gzip.open(path,'rt') as stream:asset=json.load(stream)
     if asset.get('schema')!=1:raise ValueError('Cached model uses an unsupported schema; refresh its assets')
     transforms=[];points=[];mesh_boxes={}
@@ -110,10 +147,10 @@ def details(uid):
             ident=node['mesh']
             if ident not in mesh_boxes:
                 if mesh.get('buffer'):
-                    from .assets import geometry
                     source=(path.parent/mesh['buffer']).resolve()
                     if not source.is_relative_to(path.parent.resolve()):raise ValueError('Invalid mesh buffer path')
-                    limits=geometry.bounds(source)
+                    stat=source.stat()
+                    limits=mesh_bounds(source,stat.st_mtime_ns,stat.st_size,stat.st_ino)
                     box={'min':limits[0],'max':limits[1]} if limits else None
                 else:box=bounds(mesh['vertices'])
                 mesh_boxes[ident]=box
@@ -173,26 +210,29 @@ def dispatch(server,kind,p,bridge):
         from . import mcp_session
         from .assets import CONVERTER_VERSION
         state=bpy.context.scene.ruster
+        progress={'busy':state.busy or bool(app._visual_queue),'worker_busy':state.busy,'pending_visuals':len(app._visual_queue),
+            'queued_prefabs':len(app._pending_asset_ids)+len(app._import_ids),'asset_status':state.asset_status,'asset_progress':state.asset_progress}
+        if compact_mode(p):return progress
         roots=scene.prefab_roots()
         headless=getattr(server,'headless',False)
         return {'version':__version__,'converter_version':CONVERTER_VERSION,'restart_required':bool(app.updated_version()),
             'headless':headless,'unavailable_tools':sorted(bridge.HEADLESS_UNAVAILABLE) if headless else [],
             'prefab_count':len(roots),'visible_prefabs':sum(bool(obj.get('ruster_visual')) for obj in roots),
             'unloaded_prefabs':sum(not obj.get('ruster_visual') and not obj.get('ruster_marker') for obj in roots),
-            'mode':state.mode,'native_ground':state.native_ground,'busy':state.busy or bool(app._visual_queue),'worker_busy':state.busy,'pending_visuals':len(app._visual_queue),
-            'queued_prefabs':len(app._pending_asset_ids)+len(app._import_ids),'asset_status':state.asset_status,'asset_progress':state.asset_progress,
+            'mode':state.mode,'native_ground':state.native_ground,**progress,
             'catalog_ready':(scene.cache_dir()/'catalog.sqlite3').is_file(),'coordinates':{'units':'metres','up_axis':'Z','rotation':'XYZ Euler degrees','ground_plane_z':0},
-            'project':mcp_session.project_status(),'live_preview':mcp_session.preview_status(0),
+            'project':mcp_session.project_status(prefab_count=len(roots)),'live_preview':mcp_session.preview_status(0,prefab_count=len(roots)),
             'capabilities':['project switching','live preview server controls/status/console','catalog discovery','original asset metadata','batch prefab composition','grouping','placement transforms','bounded duplication and arrays','bounds alignment','ground plane snapping','Blender context','3D cursor','relative pivot transforms','radial arrays','bounds measurements','ordered distribution','world grid snapping','RustEdit prefab and model exports','prefab-only map interchange','imported IO scalar settings','assemblies','save/export']+([] if headless else ['viewport images','Blender context and viewport controls','undo/redo']),
             'limitations':['Prefab meshes and materials are immutable. Build models by composing whole Rust prefabs.','Catalog availability means a local bundle exists, not guaranteed successful model extraction.','Validation does not simulate Rust server gameplay or collisions.']}
     if kind=='list_prefab_categories':
         rows=catalog.categories(scene.cache_dir());offset=bounded_int(p.get('offset',0),0,2**31-1,'Offset');limit=bounded_int(p.get('limit',100),1,200,'Limit')
         return {'total_categories':len(rows),'total_prefabs':sum(c for _,c in rows),'categories':[{'path':path,'count':count} for path,count in rows[offset:offset+limit]],'next_offset':offset+limit if offset+limit<len(rows) else None}
-    if kind=='get_prefab_details':return details(**p)
+    if kind=='get_prefab_details':return batch_details([p['uid']])[0]
     if kind=='get_viewport_image':
         bridge.require_idle()
         include_overlays=p.get('include_overlays',False)
         if type(include_overlays)!=bool:raise ValueError('include_overlays must be boolean')
+        width=bounded_int(p.get('width',1280),320,1280,'Viewport width')
         if bpy.app.background:raise ValueError('Viewport images require the desktop app')
         window,area,region=viewport();render=bpy.context.scene.render
         overlay=area.spaces.active.overlay
@@ -202,7 +242,7 @@ def dispatch(server,kind,p,bridge):
         try:
             overlay.show_overlays=include_overlays
             render.image_settings.file_format='PNG'
-            render.resolution_x=1280;render.resolution_y=720;render.resolution_percentage=100
+            render.resolution_x=width;render.resolution_y=round(width*9/16);render.resolution_percentage=100
             with tempfile.TemporaryDirectory(prefix='ruster-viewport-') as directory:
                 target=Path(directory)/'viewport.png'
                 with bpy.context.temp_override(window=window,area=area,region=region):bpy.ops.render.opengl(view_context=True)
@@ -218,12 +258,9 @@ def dispatch(server,kind,p,bridge):
     if kind=='request_prefab_assets':
         ids=p['uids']
         if not isinstance(ids,list) or not 1<=len(ids)<=100:raise ValueError('Request 1–100 prefab IDs')
-        for uid in ids:
-            bounded_int(uid,0,0xffffffff,'Prefab ID')
-            found=catalog.find(scene.cache_dir(),uid)
-            if not found or not found[1]:raise ValueError(f'Prefab {uid} is not available locally')
+        available_sources(ids)
         if not app.request_assets(ids):raise ValueError(bpy.context.scene.ruster.asset_status)
-        return {'requested':ids,'next_step':'Poll get_editor_status until busy is false, then get_prefab_details.'}
+        return {'requested':ids,'next_step':'Poll get_editor_status(compact=True) until busy is false, then get_prefab_details.'}
     if kind=='import_assembly':
         from .mcp_prefab_ops import MAX_NEW
         path=bridge.file_target(p['path'],'.rusterprefab',True)
@@ -244,12 +281,7 @@ def dispatch(server,kind,p,bridge):
                 raise ValueError('Assembly transform exceeds Blender number range')
             if scene.matrix_has_shear(matrix):raise ValueError('Assembly contains shear or zero scale')
             ids.add(uid)
-        database=scene.cache_dir()/'catalog.sqlite3'
-        if not database.is_file():raise ValueError('The local Rust catalog is unavailable')
-        with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
-            query=f'SELECT n.uid,n.path,{catalog.AVAILABLE} FROM names n WHERE n.uid IN ({",".join("?" for _ in ids)})'
-            sources={uid:path for uid,path,available in db.execute(query,sorted(ids)) if available}
-        if missing:=ids-sources.keys():raise ValueError(f'Prefab {min(missing)} is unavailable in the local Rust catalog')
+        sources=available_sources(ids)
         selected=list(bpy.context.selected_objects);active=bpy.context.view_layer.objects.active
         created=[];root=None;before_group=None
         try:
@@ -280,28 +312,22 @@ def dispatch(server,kind,p,bridge):
         items=p['placements']
         if not isinstance(items,list) or not 1<=len(items)<=100:raise ValueError('Provide 1–100 prefab placements')
         group_name=checked_name(p['group_name']) if p.get('group_name') is not None else None
-        created=[]
-        try:
-            for item in items:
-                if not isinstance(item,dict) or set(item)-{'uid','position','rotation_degrees','scale'}:raise ValueError('Invalid placement fields')
-                created.append(bridge.place_prefab(**item))
-            root=placement.group(created,group_name) if group_name else None
-        except Exception:
-            placement.select(created);placement.delete_selected();raise
-        info=object_infos(server,created+([root] if root else []),bridge)
+        compact=compact_mode(p)
+        created,root=bridge.place_batch(items,group_name)
+        info=object_infos(server,created+([root] if root else []),bridge,compact=compact)
         result={'objects':info[:len(created)],'group':info[-1] if root else None}
     elif kind=='transform_objects':
         items=p['transforms']
         if not isinstance(items,list) or not 1<=len(items)<=200 or any(not isinstance(i,dict) for i in items):raise ValueError('Provide 1–200 object transforms')
         from .mcp_blender import editable_roots
         objects=editable_roots([i.get('name') for i in items],bridge)
-        before={o:placement.transform_state(o) for o in objects}
-        try:
-            for obj,item in zip(objects,items):bridge.set_transform(obj,**{k:v for k,v in item.items() if k!='name'})
-        except Exception:
-            for obj,state in before.items():placement.restore_transform(obj,state)
-            bpy.context.view_layer.update();raise
-        result={'objects':object_infos(server,objects,bridge)}
+        compact=compact_mode(p)
+        bpy.context.view_layer.update()
+        transforms={}
+        for obj,item in zip(objects,items):
+            bridge.set_transform(obj,batch=transforms,**{k:v for k,v in item.items() if k!='name'})
+        bridge.apply_transforms(transforms)
+        result={'objects':object_infos(server,objects,bridge,compact=compact)}
     elif kind=='group_objects':
         objects=object_names(p['names'],bridge);independent(objects)
         if any(o.get('ruster_kind') not in {'PREFAB','GROUP'} for o in objects):raise ValueError('Only prefabs and groups can form a composition')

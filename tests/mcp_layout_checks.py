@@ -45,9 +45,24 @@ def run(server, call, uid):
         assert call('get_viewport_state') == state, params
     call('set_viewport_state', **view)
 
-    batch = call('place_prefabs', placements=[{'uid': uid, 'position': [x, 0, 0]} for x in (2, 7, 11)])
+    from unittest.mock import patch
+    from ruster.assets import catalog
+    with patch.object(catalog, 'find_many', wraps=catalog.find_many) as lookup, patch.object(scene, 'attach_visual', wraps=scene.attach_visual) as attach:
+        batch = call('place_prefabs', placements=[{'uid': uid, 'position': [x, 0, 0]} for x in (2, 7, 11)], compact=True)
+        assert lookup.call_count == attach.call_count == 1
+    assert [o['position'][0] for o in batch['objects']] == [2, 7, 11]
+    assert all(o['visual_loaded'] and 'world_bounds' not in o for o in batch['objects'])
+    page = call('list_objects', compact=True, limit=1)
+    assert page['next_offset']==1 and 'world_bounds' not in page['objects'][0]
+    fail('list_objects', compact=True, include_bounds=True)
     names = [obj['name'] for obj in batch['objects']]
     first, second, third = names
+    from ruster.mcp_prefab_ops import first_collections
+    sources = {bpy.data.objects[name] for name in names}
+    master = bpy.context.scene.collection
+    master.objects.link(bpy.data.objects[first])
+    try:assert first_collections(sources)=={obj:obj.users_collection[0] for obj in sources}
+    finally:master.objects.unlink(bpy.data.objects[first])
     model = bpy.data.objects[first].instance_collection
     measure = call('measure_objects', first=first, second=second)
     assert measure['origin_distance'] == 5. and measure['bounds_distance'] == 3.
@@ -127,6 +142,12 @@ def run(server, call, uid):
     near(bpy.data.objects[first].matrix_world.translation, [1, -1, 2.5])
     group = call('group_objects', names=[first, second], name='Layout rollback group')['name']
     fail('transform_objects_relative', names=[group, first], offset=[1, 0, 0])
+    # Failure after graph evaluation must roll back other roots too.
+    compact = call('transform_objects', transforms=[{'name': first, 'rotation_degrees':[0,0,45]}], compact=True)
+    assert compact['objects'][0]['parent']==group and 'children' not in compact['objects'][0]
+    snapshot = {name:bpy.data.objects[name].matrix_world.copy() for name in [group,*names]}
+    assert 'shear' in fail('transform_objects', transforms=[{'name':third,'position':[19,0,0]},{'name':group,'scale':[2,1,1]}])
+    assert all(bpy.data.objects[name].matrix_world==value for name,value in snapshot.items())
     # Active symmetry must not mutate peers outside a transaction.
     settings = bpy.context.scene.ruster_construction
     settings.symmetry, settings.sides = True, 3

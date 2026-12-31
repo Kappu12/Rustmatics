@@ -22,7 +22,7 @@ def viewport_capture_restore(server,call):
     original=(overlay.show_overlays,render.image_settings.file_format,
               render.resolution_x,render.resolution_y,render.resolution_percentage)
     real_bpy=mcp_building.bpy;captured=[]
-    def capture(**_kwargs):captured.append(overlay.show_overlays)
+    def capture(**_kwargs):captured.append((overlay.show_overlays,render.resolution_x,render.resolution_y))
     fake_render=SimpleNamespace(opengl=capture)
     mcp_building.bpy=SimpleNamespace(app=SimpleNamespace(background=False),context=bpy.context,
         ops=SimpleNamespace(render=fake_render),data=SimpleNamespace(images={
@@ -36,11 +36,15 @@ def viewport_capture_restore(server,call):
         overlay.show_overlays=True
         expected=(True,'JPEG',640,480,50)
         call('get_viewport_image');unchanged(expected)
-        assert captured==[False]
+        assert captured==[(False,1280,720)]
         overlay.show_overlays=False
         expected=(False,'JPEG',640,480,50)
-        call('get_viewport_image',include_overlays=True);unchanged(expected)
-        assert captured==[False,True]
+        call('get_viewport_image',include_overlays=True,width=640);unchanged(expected)
+        for width in (0,1281,False):
+            result=server.execute_command({'token':server.token,'type':'get_viewport_image','params':{'width':width}})
+            assert result['status']=='error'
+            unchanged(expected)
+        assert captured==[(False,1280,720),(True,640,360)]
         def failed_capture(**_kwargs):raise RuntimeError('Synthetic viewport capture failure')
         fake_render.opengl=failed_capture
         result=server.execute_command({'token':server.token,'type':'get_viewport_image','params':{'include_overlays':True}})
@@ -91,6 +95,16 @@ def run():
         (cache/'123456.json.gz').write_bytes(gzip.compress(json.dumps(asset).encode()))
         binary_details=call('get_prefab_details',uid=123456)
         assert binary_details['local_bounds']==details['local_bounds'] and binary_details['triangle_count']==1
+        # Repeated lookups reuse the small box, but a replaced mesh invalidates it.
+        old_bounds=geometry.bounds
+        def unexpected_bounds(*args):raise AssertionError('Reread unchanged mesh')
+        geometry.bounds=unexpected_bounds
+        try:assert call('get_prefabs_details',uids=[123456]*2)['prefabs']==[binary_details]*2
+        finally:geometry.bounds=old_bounds
+        geometry.write(buffer,[[2*x,y,z] for x,y,z in spec['vertices']],[],spec['submeshes'])
+        assert call('get_prefab_details',uid=123456)['local_bounds']['dimensions']==[4,1,2]
+        geometry.write(buffer,spec['vertices'],[],spec['submeshes'])
+        assert call('get_prefab_details',uid=123456)==binary_details
         placed=call('place_prefab',uid=123456,position=[1,2,25],rotation_degrees=[0,0,45],scale=[2,2,2]);name=placed['name']
         assert placed['geometry_read_only'] and abs(placed['rotation_degrees'][2]-45)<.001
         assert not protection.model_error(bpy.data.objects[name])
@@ -297,6 +311,15 @@ def run():
         app._visual_queue.append(name)
         try:assert call('get_editor_status')['busy'] and call('get_editor_status')['pending_visuals']>0
         finally:app._visual_queue.clear()
+        # Asset polling must not traverse scene placements or calculate project state.
+        status=call('get_editor_status')
+        roots=scene.prefab_roots
+        def no_scan():raise AssertionError('Unexpected scene traversal')
+        scene.prefab_roots=no_scan
+        try:progress=call('get_editor_status',compact=True)
+        finally:scene.prefab_roots=roots
+        assert 'project' not in progress and progress['busy']==status['busy']
+        assert all(status[key]==value for key,value in progress.items())
         # Assemblies authored within the existing 2000-placement operation
         # budget must reload, including compositions larger than the old 1000 cap.
         from ruster.core import wire
@@ -352,6 +375,13 @@ def run():
             raise RuntimeError('Synthetic grouping failure')
         placement.group=failed_group
         try:failed=server.execute_command({'token':server.token,'type':'import_assembly','params':{'path':str(root/'build.rusterprefab'),'position':[0,0,0]}})
+        finally:placement.group=old_group
+        assert failed['status']=='error' and 'Synthetic grouping failure' in failed['message']
+        assert set(bpy.data.objects)==before_objects and set(bpy.context.selected_objects)==before_selection
+        assert bpy.context.view_layer.objects.active==before_active
+        placement.group=failed_group
+        try:failed=server.execute_command({'token':server.token,'type':'place_prefabs','params':{
+            'group_name':'Rollback','placements':[{'uid':123456,'position':[0,0,0]}]*3}})
         finally:placement.group=old_group
         assert failed['status']=='error' and 'Synthetic grouping failure' in failed['message']
         assert set(bpy.data.objects)==before_objects and set(bpy.context.selected_objects)==before_selection

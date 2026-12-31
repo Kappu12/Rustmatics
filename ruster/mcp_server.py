@@ -188,9 +188,9 @@ class ObjectTransform(BaseModel):
 
 
 @mcp.tool(annotations=READ)
-def get_editor_status()->dict:
-    """Start here for project mode, catalog readiness, asset loading and available tools. If headless is true, see ruster://guide/headless for automation and exports."""
-    return command('get_editor_status')
+def get_editor_status(compact:bool=False)->dict:
+    """Start here for project mode, catalog readiness, asset loading and available tools. Poll compact=True for asset progress and queue counts only. If headless is true, see ruster://guide/headless for automation and exports."""
+    return command('get_editor_status',compact=compact)
 
 
 @mcp.tool(annotations=READ)
@@ -207,20 +207,20 @@ def get_prefab_details(uid:int)->dict:
 
 @mcp.tool(annotations=EDIT)
 def request_prefab_assets(uids:list[int])->dict:
-    """Queue extraction of 1–100 locally available prefab models without placing objects. Poll get_editor_status until idle, then inspect details/place."""
+    """Queue extraction of 1–100 locally available prefab models without placing objects. Poll get_editor_status(compact=True) until idle, then inspect details/place."""
     return command('request_prefab_assets',uids=uids)
 
 
 @mcp.tool(annotations=EDIT)
-def place_prefabs(placements:list[PrefabPlacement],group_name:str|None=None)->dict:
-    """Build a model from 1–100 whole Rust prefabs in one undo step. Every position/rotation/scale is absolute WORLD space. Optionally create a named composition group. Entire batch rolls back if any placement fails. Geometry remains original."""
-    return command('place_prefabs',placements=[p.model_dump() for p in placements],group_name=group_name)
+def place_prefabs(placements:list[PrefabPlacement],group_name:str|None=None,compact:bool=False)->dict:
+    """Build a model from 1–100 whole Rust prefabs in one undo step. Every position/rotation/scale is absolute WORLD space. Optionally create a named composition group. Entire batch rolls back if any placement fails. Geometry remains original. Use compact=True to skip bounds and return names, kinds, prefab IDs, parents, positions and visual_loaded."""
+    return command('place_prefabs',placements=[p.model_dump(exclude_none=True) for p in placements],group_name=group_name,compact=compact)
 
 
 @mcp.tool(annotations=EDIT)
-def transform_objects(transforms:list[ObjectTransform])->dict:
-    """Atomically transform 1–200 placements/groups in one undo step. Absolute world transforms. On error restores all transforms. Choose parent group OR descendants, not both."""
-    return command('transform_objects',transforms=[p.model_dump(exclude_none=True) for p in transforms])
+def transform_objects(transforms:list[ObjectTransform],compact:bool=False)->dict:
+    """Atomically transform 1–200 placements/groups in one undo step. Absolute world transforms. On error restores all transforms. Choose parent group OR descendants, not both. Use compact=True for brief results without bounds."""
+    return command('transform_objects',transforms=[p.model_dump(exclude_none=True) for p in transforms],compact=compact)
 
 
 @mcp.tool(annotations=EDIT)
@@ -248,9 +248,9 @@ def focus_view(names:list[str],axis:Literal['CURRENT','TOP','BOTTOM','FRONT','BA
 
 
 @mcp.tool(annotations=READ)
-def get_viewport_image(include_overlays:bool=False)->Image:
-    """Return a clean PNG of the current 3D viewport. Overlays (grids, relationships and selection outlines) are hidden by default; include_overlays=True includes them. Restores viewport/render settings on success or failure. Requires the desktop app."""
-    result=command('get_viewport_image',include_overlays=include_overlays)
+def get_viewport_image(include_overlays:bool=False,width:int=1280)->Image:
+    """Return a 16:9 PNG of the current 3D viewport. Width 320 to 1280 px, use 640 for quick checks. Overlays (grids, relationships and selection outlines) are hidden by default; include_overlays=True includes them. Restores viewport/render settings on success or failure. Requires the desktop app."""
+    result=command('get_viewport_image',include_overlays=include_overlays,width=width)
     return Image(data=base64.b64decode(result['data']),format='png')
 
 
@@ -269,12 +269,12 @@ def import_assembly(path:str,position:list[float],name:str|None=None)->dict:
 BUILDING_GUIDE="""Rustmatics prefab authoring workflow
 1. get_editor_status reports actual version, converter_version, restart_required, visible and unloaded placements. Enable Preferences MCP and open a prefab composition. Wait for extraction/visual loading before requesting more assets.
 2. list_prefab_categories discovers taxonomy. search_prefabs includes hidden/IO helpers and supports descriptive tokens in any word order and aliases. Empty query browses all; follow next_offset. Never guess IDs. Local availability does not guarantee successful model extraction.
-3. get_prefab_details/get_prefabs_details inspect original cached model dimensions and enclosing bounds. request_prefab_assets queues up to 100 real IDs; poll status then retry details. No full-engine scan is needed.
+3. get_prefab_details/get_prefabs_details inspect original cached model dimensions and enclosing bounds. request_prefab_assets queues up to 100 real IDs; poll get_editor_status(compact=True) until busy is false, then retry details. No full-engine scan is needed.
 4. Coordinates are world XYZ metres, Z up. Rotation is XYZ Euler degrees; scale is a finite nonzero factor. Ground is an authoring plane at Z=0. snap_objects_to_plane moves true loaded model bottoms to a plane. align_objects uses MIN/CENTER/MAX bounds on X/Y/Z; omitted target uses the first object's bound.
 5. Compose whole prefabs using atomic place_prefabs (up to 100) and transform_objects (up to 200). Groups preserve world transforms. Select parent groups OR descendants per batch. Prefer uniform group scale to avoid shear. Original meshes/materials remain linked and read-only.
-6. list_objects/get_selection paginate lightweight metadata. include_bounds opts into model world bounds; get_objects_info batches up to 200 objects, get_prefabs_details up to 20 IDs. Child and mutation names are capped at 200; list_objects locates more without returning huge groups.
+6. list_objects/get_selection paginate lightweight metadata. include_bounds opts into model world bounds; get_objects_info batches up to 200 objects, get_prefabs_details up to 20 IDs. For list_objects, place_prefabs and transform_objects, compact=True skips bounds and returns only names, kinds, prefab IDs, parents, world positions and visual_loaded. Child and mutation names are capped at 200; list_objects locates more without returning huge groups.
 7. duplicate_objects makes one translated copy. array_objects makes count NEW copies using per-step world offset and XYZ rotation about the chosen roots' mean origin. Requests roll back on failure and allow at most 2000 new prefab placements/4000 hierarchy objects. delete_objects validates all targets before deletion. Undo/redo also affects manual edits.
-8. focus_view frames native axes, OBLIQUE, or explicit XYZ rotation_degrees without transforming models. get_viewport_image defaults to a clean image; include_overlays=True includes guides. Viewport/render settings are restored after capture. Bounds enclose render geometry, not collision shapes; they do not certify server gameplay.
+8. focus_view frames native axes, OBLIQUE, or explicit XYZ rotation_degrees without transforming models. get_viewport_image defaults to a clean 1280x720 image. Use width=640 for quick checks. Set include_overlays=True to show guides. Viewport/render settings are restored after capture. Bounds enclose render geometry, not collision shapes; they do not certify server gameplay.
 9. export_prefab writes RustEdit 2 .asset or legacy .prefab according to the destination extension. Legacy import_prefab and .prefab re-export preserve supported imported metadata. get_io_settings/set_io_settings expose only verified EXISTING imported IO scalar fields; wiring creation is unsupported. export_assembly uses explicit world origin when supplied, otherwise the single selected group's pivot or the mean placement position. import_assembly supports 2000 placements and preserves its requested position as group pivot. get_export_formats lists available GLB/FBX/OBJ and other model exporters; export_models uses bounded disposable copies and preserves source scene and selection.
 10. import_map_prefabs appends ONLY prefab placements from .map, ignoring terrain/paths. export_map writes prefab placements and, when added, native Rust ground layers. validate_map checks compositions and ground, save_project writes .ruster including source.map for ground. Destinations are absolute; existing files require overwrite=True. Source models and selection survive exports.
 11. get_blender_context inspects Blender version, mode, cursor and native snapping. get_viewport_state/set_viewport_state control view target, distance, rotation, projection, shading, overlays, X-ray, lens and clipping without moving prefabs. set_cursor sets world location and XYZ orientation (omitted rotation resets to zero). Viewport and cursor settings are UI state, not an undo step.
@@ -318,9 +318,9 @@ def audit_rust_composition()->str:
 
 
 @mcp.tool(annotations=READ)
-def list_objects(limit:int=100,offset:int=0,query:str='',kind:str='',prefab_id:int|None=None,include_bounds:bool=False)->dict:
-    """Page 1–200 placements/groups; bounds are opt-in. Filter names, kind PREFAB/GROUP or ID. Follow next_offset."""
-    return command('list_objects',limit=limit,offset=offset,query=query,kind=kind,prefab_id=prefab_id,include_bounds=include_bounds)
+def list_objects(limit:int=100,offset:int=0,query:str='',kind:str='',prefab_id:int|None=None,include_bounds:bool=False,compact:bool=False)->dict:
+    """Page 1–200 placements/groups; bounds are opt-in. Filter names, kind PREFAB/GROUP or ID. Follow next_offset. Use compact=True without bounds for names, kinds, prefab IDs, parents, positions and visual_loaded."""
+    return command('list_objects',limit=limit,offset=offset,query=query,kind=kind,prefab_id=prefab_id,include_bounds=include_bounds,compact=compact)
 
 @mcp.tool(annotations=READ)
 def get_objects_info(names:list[str],include_bounds:bool=True)->dict:

@@ -45,6 +45,9 @@ def test_real_stdio_mcp_handshake_and_tool_schema(tmp_path,monkeypatch):
                 schema=tools['place_prefabs'].inputSchema
                 assert 'PrefabPlacement' in schema['$defs'] and 'position' in schema['$defs']['PrefabPlacement']['required']
                 assert tools['get_viewport_image'].inputSchema['properties']['include_overlays']['default'] is False
+                assert tools['get_viewport_image'].inputSchema['properties']['width']['default']==1280
+                for tool in ('get_editor_status','place_prefabs','transform_objects','list_objects'):
+                    assert tools[tool].inputSchema['properties']['compact']['default'] is False
                 view=tools['focus_view'].inputSchema['properties']
                 assert 'OBLIQUE' in view['axis']['enum'] and 'rotation_degrees' in view
                 assert 'origin' in tools['export_assembly'].inputSchema['properties']

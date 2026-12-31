@@ -43,7 +43,7 @@ async def run():
             assert (await call('get_prefab_details',uid=123456))['cached']
             obj=await call('place_prefab',uid=123456,position=[1,2,25])
             for _ in range(600):
-                if not (await call('get_editor_status'))['busy']:break
+                if not (await call('get_editor_status',compact=True))['busy']:break
                 await asyncio.sleep(.1)
             else:raise AssertionError('Placed model preview did not finish loading')
             name=obj['name'];assert obj['geometry_read_only']
@@ -83,8 +83,10 @@ async def run():
             image_data=base64.b64decode(next(c.data for c in image.content if c.type=='image'))
             assert image_data[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('>II',image_data[16:24])==(1280,720)
             (directory/'viewport.png').write_bytes(image_data)
-            with_guides=await session.call_tool('get_viewport_image',{'include_overlays':True})
+            with_guides=await session.call_tool('get_viewport_image',{'include_overlays':True,'width':640})
             assert not with_guides.isError and any(c.type=='image' for c in with_guides.content)
+            preview=base64.b64decode(next(c.data for c in with_guides.content if c.type=='image'))
+            assert struct.unpack('>II',preview[16:24])==(640,360)
             await call('export_assembly',names=[group],path=str(directory/'composition.rusterprefab'))
             imported=await call('import_assembly',path=str(directory/'composition.rusterprefab'),position=[5,5,20],name='Imported SDK composition')
             assert imported['prefab_count']==2

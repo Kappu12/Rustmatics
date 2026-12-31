@@ -18,6 +18,9 @@ from .ui_style import ICONS as I,action,properties,wrapped
 _server=None
 _loading=False
 _classes=[]
+# These reads leave selection alone even when an input or cached model is invalid.
+SELECTION_FREE_READS={'ping','get_editor_status','get_prefab_details','get_prefabs_details',
+    'search_prefabs','list_prefab_categories','list_objects','list_map_objects','get_objects_info','get_object_info'}
 HEADLESS_UNAVAILABLE={'get_viewport_image','get_viewport_state','set_viewport_state','focus_view','undo','redo'}
 
 
@@ -73,52 +76,102 @@ def prefab_search(query='',category='',limit=20,offset=0,available_only=False):
         'catalog_ready':(scene.cache_dir()/'catalog.sqlite3').is_file()}
 
 
-def set_transform(obj,position=None,rotation_degrees=None,scale=None):
-    bpy.context.view_layer.update()
-    location,rotation,old_scale=obj.matrix_world.decompose()
+def desired_transform(position,rotation_degrees,scale,original=None):
+    if original is None:
+        location,rotation,old_scale=Vector(),Euler().to_quaternion(),Vector((1,1,1))
+    else:location,rotation,old_scale=original.decompose()
     if position is not None:location=Vector(vector(position,'Position'))
     if rotation_degrees is not None:rotation=Euler(tuple(math.radians(v) for v in vector(rotation_degrees,'Rotation')),'XYZ').to_quaternion()
     if scale is not None:old_scale=Vector(vector(scale,'Scale',True))
-    original=placement.transform_state(obj)
     desired=Matrix.LocRotScale(location,rotation,old_scale)
     if not all(math.isfinite(v) for row in desired for v in row):raise ValueError('Transform exceeds Blender number range')
-    obj.matrix_world=desired
-    bpy.context.view_layer.update()
-    # Nonuniform group scale plus child rotation cannot be exported as Rust TRS.
-    affected=[obj]+list(obj.children_recursive)
+    return desired
+
+
+def apply_transforms(transforms, *, new=False):
+    """Apply independent roots together. The caller removes new objects on failure."""
+    before={} if new else {obj:placement.transform_state(obj) for obj in transforms}
     try:
-        if max(abs(desired[i][j]-obj.matrix_world[i][j]) for i in range(4) for j in range(4))>1e-4:
-            raise ValueError('Parent transforms cannot represent this world transform without shear')
-        for item in affected:
+        for obj,matrix in transforms.items():obj.matrix_world=matrix
+        bpy.context.view_layer.update()
+        for obj,desired in transforms.items():
+            if max(abs(desired[i][j]-obj.matrix_world[i][j]) for i in range(4) for j in range(4))>1e-4:
+                raise ValueError('Parent transforms cannot represent this world transform without shear')
+        # Nonuniform group scale plus child rotation cannot be exported as Rust TRS.
+        # Walk the batch with one hierarchy pass, not one scene scan per root.
+        children=mcp_building.hierarchy()
+        pending=list(transforms)
+        while pending:
+            item=pending.pop()
+            pending.extend(children.get(item,()))
             if item.get('ruster_kind') not in {'PREFAB','GROUP'}:continue
             if not all(math.isfinite(v) for row in item.matrix_world for v in row):raise ValueError('Transform exceeds Blender number range')
-            loc,rot,scl=item.matrix_world.decompose();rebuilt=Matrix.LocRotScale(loc,rot,scl)
-            if any(abs(v)<1e-7 for v in scl) or scene.matrix_has_shear(item.matrix_world):
+            if scene.matrix_has_shear(item.matrix_world):
                 raise ValueError('This transform introduces shear or zero scale; use uniform group scale')
     except Exception:
-        placement.restore_transform(obj,original);bpy.context.view_layer.update();raise
+        if before:
+            for obj,state in before.items():placement.restore_transform(obj,state)
+            bpy.context.view_layer.update()
+        raise
+
+
+def set_transform(obj,position=None,rotation_degrees=None,scale=None,*,batch=None):
+    if batch is None:bpy.context.view_layer.update()
+    desired=desired_transform(position,rotation_degrees,scale,obj.matrix_world)
+    if batch is None:apply_transforms({obj:desired})
+    else:batch[obj]=desired
+
+
+def place_batch(items,group_name=None):
+    prepared=[]
+    for item in items:
+        if not isinstance(item,dict) or set(item)-{'uid','position','rotation_degrees','scale'}:raise ValueError('Invalid placement fields')
+        uid=mcp_building.bounded_int(item.get('uid'),0,0xffffffff,'Prefab ID')
+        position=vector(item.get('position'),'Position')
+        desired=desired_transform(position,item.get('rotation_degrees'),item.get('scale'))
+        fields=[wire.encode(1,2,b'Decor'),wire.encode(2,0,uid)]
+        fields=wire.replace(fields,3,2,wire.set_vector(None,scene.to_unity(position)))
+        fields=wire.replace(fields,5,2,wire.set_vector(None,(1.,1.,1.)))
+        prepared.append((uid,fields,desired))
+    sources=mcp_building.available_sources([uid for uid,_,_ in prepared])
+    collection=bpy.data.collections.get('Prefabs') or scene.new_collection('Prefabs')
+    created=[];transforms={};models={};before_group=None
+    try:
+        for uid,fields,desired in prepared:
+            obj=scene.root_object(fields,collection);created.append(obj)
+            transforms[obj]=desired
+            scene.name_prefab(obj,sources[uid])
+            if uid in models:scene.link_visual(obj,models[uid])
+            else:
+                scene.attach_visual(obj)
+                if obj.instance_collection and obj.instance_collection.library and obj.get('ruster_visual'):
+                    models[uid]=obj.instance_collection
+        apply_transforms(transforms,new=True)
+        if group_name:
+            before_group=set(bpy.data.objects)
+            root=placement.group(created,group_name)
+        else:
+            placement.select(created[-1:])
+            root=None
+    except Exception:
+        if before_group is not None:
+            for obj in set(bpy.data.objects)-before_group:bpy.data.objects.remove(obj,do_unlink=True)
+        children=mcp_building.hierarchy()
+        pending=created.copy()
+        while pending:
+            obj=pending.pop();pending.extend(children.get(obj,()))
+            bpy.data.objects.remove(obj,do_unlink=True)
+        raise
+    missing=[obj for obj in created if not obj.get('ruster_visual') and not obj.get('ruster_marker')]
+    if missing:
+        try:app.request_missing_visuals(missing)
+        except Exception as error:bpy.context.scene.ruster.asset_status=f'Placed prefabs. Could not queue models: {error}'
+    return created,root
 
 
 def place_prefab(uid,position,rotation_degrees=None,scale=None):
-    if type(uid)!=int or not 0<=uid<=0xFFFFFFFF:raise ValueError('Invalid Rust prefab ID')
-    found=catalog.find(scene.cache_dir(),uid)
-    if not found or not found[1]:raise ValueError('Prefab is unavailable in the local Rust catalog')
-    position=vector(position,'Position')
-    if rotation_degrees is not None:vector(rotation_degrees,'Rotation')
-    if scale is not None:vector(scale,'Scale',True)
-    fields=[wire.encode(1,2,b'Decor'),wire.encode(2,0,uid)]
-    fields=wire.replace(fields,3,2,wire.set_vector(None,scene.to_unity(position)))
-    fields=wire.replace(fields,5,2,wire.set_vector(None,(1.,1.,1.)))
-    obj=scene.root_object(fields,bpy.data.collections.get('Prefabs') or scene.new_collection('Prefabs'))
-    scene.name_prefab(obj,found[0])
-    try:
-        scene.attach_visual(obj);set_transform(obj,position,rotation_degrees,scale)
-    except Exception:
-        for child in list(obj.children_recursive):bpy.data.objects.remove(child,do_unlink=True)
-        bpy.data.objects.remove(obj,do_unlink=True);raise
-    placement.select([obj])
-    if not obj.get('ruster_visual') and not obj.get('ruster_marker'):app.request_missing_visuals([obj])
-    return obj
+    created,_=place_batch([dict(uid=uid,position=position,rotation_degrees=rotation_degrees,scale=scale)])
+    return created[0]
 
 
 def file_target(path,extension,overwrite):
@@ -156,6 +209,8 @@ class RusterMCPServer(BlenderMCPServer):
             if not windows and not self.headless:raise ValueError('Rustmatics has no active window')
             window=next((w for w in windows if any(a.type=='VIEW_3D' for a in w.screen.areas)),windows[0] if windows else None)
             with nullcontext() if self.headless else bpy.context.temp_override(window=window):
+                if command.get('type') in SELECTION_FREE_READS:
+                    return {'status':'success','result':self.dispatch(command['type'],params)}
                 selected=[obj.name for obj in bpy.context.selected_objects]
                 active=bpy.context.view_layer.objects.active
                 active_name=active.name if active else None
@@ -214,7 +269,7 @@ class RusterMCPServer(BlenderMCPServer):
         if kind=='place_prefab':obj=place_prefab(**params);result=object_info(self,obj.name)
         elif kind=='transform_object':
             values=dict(params);obj=map_object(values.pop('name'))
-            set_transform(obj,**values);result=object_info(self,obj.name)
+            set_transform(obj,batch=None,**values);result=object_info(self,obj.name)
         if bpy.context.preferences.edit.use_global_undo:bpy.ops.ed.undo_push(message='MCP: '+kind.replace('_',' ').title())
         app.redraw()
         return result

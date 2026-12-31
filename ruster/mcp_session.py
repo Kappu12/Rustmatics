@@ -9,14 +9,14 @@ PROJECT_EDIT={'new_project','open_project'}
 EDIT=PROJECT_EDIT|{'start_live_preview','stop_live_preview','send_live_preview_command','grant_live_preview_owner'}
 
 
-def project_status():
+def project_status(*,prefab_count=None):
     state=bpy.context.scene.ruster
     return {'mode':state.mode,'title':state.title,'path':state.project_path or None,
-        'unsaved_changes':quitting.has_unsaved_changes(),'prefab_count':len(scene.prefab_roots()),
+        'unsaved_changes':quitting.has_unsaved_changes(),'prefab_count':len(scene.prefab_roots()) if prefab_count is None else prefab_count,
         'preview_active':bool(live_preview._job and live_preview._job.active)}
 
 
-def preview_status(log_lines=20):
+def preview_status(log_lines=20,*,prefab_count=None):
     from .mcp_building import bounded_int
     from .core.preview_protocol import MAX_SNAPSHOT
     bounded_int(log_lines,0,100,'Log line count')
@@ -27,7 +27,7 @@ def preview_status(log_lines=20):
     port=job.port if job and job.active else state.port
     info.update(active=bool(job and job.active),address=f'127.0.0.1:{port}',connect_command=f'connect 127.0.0.1:{port}',
         terrain_restart_required=live_preview.ground_changed(),
-        placement_count=len(scene.prefab_roots()),placement_limit=None,snapshot_byte_limit=MAX_SNAPSHOT,
+        placement_count=len(scene.prefab_roots()) if prefab_count is None else prefab_count,placement_limit=None,snapshot_byte_limit=MAX_SNAPSHOT,
         server=live_preview._server_status,client=live_preview._client_status,
         error=live_preview._error,scene_error=live_preview._snapshot_error,
         client_module_loaded=live_preview._module_loaded,client_check=live_preview._probe_message,
