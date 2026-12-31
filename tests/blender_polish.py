@@ -23,7 +23,8 @@ def run():
         app._pending_asset_ids.add(4)
         assert loading.model_summary()=={'READY':1,'ISSUE':2,'HELPER':1,'LOADING':1,'MISSING':1}
         bpy.context.scene.ruster.busy=True
-        assert loading.header_label(bpy.context.scene.ruster,loading.model_summary())=='Loading assets…'
+        assert loading.header_label(bpy.context.scene.ruster,loading.model_summary())=='Loading models · 1 left'
+        assert loading.header_label(bpy.context.scene.ruster,{'LOADING':0})=='Loading assets…'
         bpy.context.scene.ruster.busy=False
         assert '2 with issues' in loading.header_label(bpy.context.scene.ruster,loading.model_summary())
         app.save_project(Path(directory)/'Saved.ruster')

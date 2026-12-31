@@ -20,11 +20,19 @@ _cycle=None
 _last_press=None
 _hover_generation=0
 _pending_hover={}
+_volume_index=None
+
+
+@persistent
+def invalidate_index(*_args):
+    global _volume_index
+    _volume_index=None
 
 
 def attach(root, asset, base):
     """Persist small collider descriptions so saved projects also work offline."""
     from .assets import geometry
+    invalidate_index()
     transforms=[]
     for node in asset['nodes']:
         parent=node['parent']
@@ -61,6 +69,7 @@ def attach(root, asset, base):
 
 
 def refresh_markers(context_scene):
+    invalidate_index()
     shown=context_scene.ruster_show_volumes
     # Saving can happen partway through the asynchronous preview queue. Recover
     # unresolved copies from a loaded peer of the SAME native prefab, offline.
@@ -164,8 +173,18 @@ def overlay_enabled(context):
 
 
 def visible_volumes(context):
-    return (obj for obj in context.view_layer.objects if obj.get('ruster_marker')=='VOLUME' and
-        obj.visible_get(view_layer=context.view_layer,viewport=context.space_data))
+    """Share the candidate list between draw and picking, never visibility."""
+    global _volume_index
+    layer=context.view_layer
+    key=(context.scene.as_pointer(),layer.as_pointer(),len(layer.objects))
+    if _volume_index is None or _volume_index[0]!=key:
+        _volume_index=(key,tuple(obj for obj in layer.objects if obj.get('ruster_marker')=='VOLUME'))
+    for obj in _volume_index[1]:
+        try:
+            if obj.get('ruster_marker')=='VOLUME' and obj.visible_get(view_layer=layer,viewport=context.space_data):
+                yield obj
+        except ReferenceError:
+            invalidate_index()
 
 
 def semantic_type(obj):
@@ -217,6 +236,8 @@ def near_pointer(cached,view,point,radius):
 
 def candidates(context,point):
     if not overlay_enabled(context):return []
+    visible=list(visible_volumes(context))
+    if not visible:return []
     matrix=context.region_data.perspective_matrix
     width,height=context.region.width,context.region.height
     view=(matrix.copy().freeze(),width,height)
@@ -224,7 +245,7 @@ def candidates(context,point):
     hits=[];faces=[]
     origin=view3d_utils.region_2d_to_origin_3d(context.region,context.region_data,point,clamp=context.space_data.clip_end)
     direction=view3d_utils.region_2d_to_vector_3d(context.region,context.region_data,point)
-    for obj in visible_volumes(context):
+    for obj in visible:
         if obj.hide_select:continue
         cached=boundary(obj)
         if not near_pointer(cached,view,point,radius):continue
@@ -250,6 +271,8 @@ def draw_bounds():
     """Faint semantic fills and x-ray wires, independent of input/gizmo picking."""
     context=bpy.context
     if not overlay_enabled(context):return
+    visible=list(visible_volumes(context))
+    if not visible:return
     import gpu
     from gpu_extras.batch import batch_for_shader
     shader=gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
@@ -259,7 +282,7 @@ def draw_bounds():
     try:
         gpu.state.blend_set('ALPHA');gpu.state.depth_test_set('NONE');gpu.state.depth_mask_set(False)
         entries=[(obj,boundary(obj),volume_style.state(semantic_type(obj),obj.select_get(),hover==obj.get('ruster_instance')))
-            for obj in visible_volumes(context)]
+            for obj in visible]
         # Finish all fills before any outlines, so enclosing tint cannot wash
         # out a nested boundary. Picking is analytical, never a GPU/modal gizmo.
         fill_shader.bind()
@@ -328,6 +351,8 @@ class RUSTER_OT_watch_volume_hover(bpy.types.Operator):
         if self.generation!=_hover_generation:return {'CANCELLED'}
         if event.type=='MOUSEMOVE':
             _pending_hover[context.window.as_pointer()]=(event.mouse_x,event.mouse_y)
+            if not bpy.app.timers.is_registered(refresh_pending_hover):
+                bpy.app.timers.register(refresh_pending_hover,first_interval=.03)
         # Never consume a button, wheel, navigation event or gizmo drag.
         return {'PASS_THROUGH'}
 
@@ -351,7 +376,7 @@ def refresh_pending_hover():
                 instance=hits[0].get('ruster_instance') if hits else None
                 if _hover.get(key)!=instance:_hover[key]=instance;area.tag_redraw()
     # Coalesce motion without losing the final event when the mouse stops.
-    return .03
+    return .03 if _pending_hover else None
 
 
 def ensure_hover_watch():
@@ -420,9 +445,11 @@ def register():
         _keymaps.append((km,item))
     for handlers in (bpy.app.handlers.load_post,bpy.app.handlers.undo_post,bpy.app.handlers.redo_post):
         handlers.append(restore_markers)
+    for handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre,
+                     bpy.app.handlers.depsgraph_update_post):
+        handlers.append(invalidate_index)
     if not bpy.app.background:
         bpy.app.timers.register(ensure_hover_watch,first_interval=.1,persistent=True)
-        bpy.app.timers.register(refresh_pending_hover,first_interval=.03,persistent=True)
 
 
 def unregister():
@@ -436,6 +463,10 @@ def unregister():
         bpy.types.SpaceView3D.draw_handler_remove(_draw_handle,'WINDOW');_draw_handle=None
     for handlers in (bpy.app.handlers.load_post,bpy.app.handlers.undo_post,bpy.app.handlers.redo_post):
         if restore_markers in handlers:handlers.remove(restore_markers)
+    for handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.undo_pre,bpy.app.handlers.redo_pre,
+                     bpy.app.handlers.depsgraph_update_post):
+        if invalidate_index in handlers:handlers.remove(invalidate_index)
+    invalidate_index()
     for cls in (RUSTER_OT_watch_volume_hover,RUSTER_OT_hover_volume,RUSTER_OT_select_volume):bpy.utils.unregister_class(cls)
     del bpy.types.Scene.ruster_show_volumes
     descriptions.cache_clear()

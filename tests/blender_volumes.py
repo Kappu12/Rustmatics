@@ -53,6 +53,10 @@ def run():
             assert faces and edges
             assert volumes.boundary(root)['triangles']
         roots=scene.prefab_roots()
+        assert set(volumes.visible_volumes(bpy.context)) == set(roots)
+        index=volumes._volume_index
+        assert len(list(volumes.visible_volumes(bpy.context)))==3 and volumes._volume_index is index
+        assert not bpy.app.timers.is_registered(volumes.refresh_pending_hover)
         assert {volumes.semantic_type(o) for o in roots}=={'SAFE_ZONE','NO_BUILD','NO_ENTRY'}
         safe=next(o for o in roots if o['ruster_uid']=='1')
         del safe['ruster_volume_type'];safe.name='User renamed this volume'
@@ -64,10 +68,13 @@ def run():
         bpy.context.view_layer.update()
         record=wire.serialize(studio.prefab_records([pending],Vector())[0])
         volumes.restore_markers()
+        assert pending in list(volumes.visible_volumes(bpy.context))
         assert pending['ruster_marker']=='VOLUME' and volumes.meshes(pending)
         assert pending['ruster_volume_shapes']==next(o for o in roots if o['ruster_uid']=='1')['ruster_volume_shapes']
         assert wire.serialize(studio.prefab_records([pending],Vector())[0])==record
         bpy.data.objects.remove(pending,do_unlink=True)
+        bpy.context.view_layer.update()
+        assert set(volumes.visible_volumes(bpy.context)) == set(roots)
         before=[wire.serialize(r) for r in studio.prefab_records(roots,Vector())]
         fingerprint=quitting.fingerprint()
         bpy.context.scene.ruster_show_volumes=False

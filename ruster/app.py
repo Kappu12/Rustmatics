@@ -611,11 +611,8 @@ def open_path(path):
     global _pending_project
     path = Path(path).resolve()
     if path.suffix.lower() == '.prefab':
-        from .studio import new_prefab, import_prefab
-        from .core.rustedit_prefab import RustEditPrefab
-        RustEditPrefab.load(path)  # Validate before replacing the current project.
-        new_prefab()
-        import_prefab(path)
+        from .studio import import_prefab
+        import_prefab(path, replace=True)
         bpy.context.scene.ruster.title = path.stem
     elif path.suffix.lower() == '.map':
         from .map_prefabs import import_map

@@ -20,6 +20,12 @@ def run():
         target = directory/'Saved Project.ruster'
         assert bpy.ops.ruster.save(filepath=str(target)) == {'FINISHED'}
         assert target.is_file() and not quitting.has_unsaved_changes()
+        extra = scene.new_collection('Second placement collection')
+        app.save_project(target)
+        extra.objects.link(root)
+        assert quitting.has_unsaved_changes(), 'Linking to another collection was ignored'
+        extra.objects.unlink(root)
+        assert not quitting.has_unsaved_changes(), 'Restoring membership stayed dirty'
         quitting.status_tick()
         assert quitting.save_status() == 'Saved'
         root.location.x = 5

@@ -49,11 +49,32 @@ def collection_steps(collection):
     return value
 
 
+def membership_steps(objects):
+    """Invert Blender's users_collection query once per document scan."""
+    memberships = {}
+    include_linked = any(obj.library for obj in objects)
+    collections = list(bpy.data.collections) + [s.collection for s in bpy.data.scenes]
+    for collection in collections:
+        # A linked asset library cannot contain our local placement roots.
+        if collection.library and not include_linked:
+            continue
+        name = collection.name
+        # Snapshot before yielding. Blender can free collection nodes on edits.
+        for index, obj in enumerate(list(collection.objects)):
+            memberships.setdefault(obj.session_uid, []).append(name)
+            if index % 32 == 31:
+                yield
+        yield
+    return memberships
+
+
 def fingerprint_steps():
     """Hash independent records so timer scans can yield before encoding more."""
     state = bpy.context.scene.ruster
     objects, sources = [], set()
-    for obj in list(bpy.context.scene.objects):
+    roots = list(bpy.context.scene.objects)
+    memberships = yield from membership_steps(roots)
+    for obj in roots:
         if obj.get('ruster_kind') == 'VISUAL':
             yield
             continue
@@ -68,7 +89,7 @@ def fingerprint_steps():
                         tuple(tuple(row) for row in obj.matrix_basis),
                         tuple(tuple(row) for row in obj.matrix_parent_inverse),
                         tuple((key, property_value(obj.get(key))) for key in DOCUMENT_PROPERTIES),
-                        tuple(sorted(c.name for c in obj.users_collection)),
+                        tuple(sorted(memberships.get(obj.session_uid, ()))),
                         obj.hide_viewport, obj.hide_render, obj.hide_get())))
         yield
     texts = []
@@ -149,7 +170,7 @@ def status_tick():
     if _saved is None:
         _status_scan = None
         dirty = bool(bpy.context.scene.objects)
-    elif not state.project_path or not Path(state.project_path).is_file():
+    elif not state.project_path or (_status_scan is None and not Path(state.project_path).is_file()):
         _status_scan = None
         dirty = True
     else:

@@ -180,12 +180,10 @@ def prefab_records(roots, origin):
     return records
 
 
-def import_prefab(path):
+def import_prefab(path, *, replace=False):
     path = Path(path)
     data = RustEditPrefab.load(path)  # Validate everything before creating objects.
     companions = rustedit_terrain.read_companions(path)
-    cursor = bpy.context.scene.cursor.location.copy()
-    collection = bpy.data.collections.get('Prefabs') or scene.new_collection('Prefabs')
     io_positions = set()
     linked_extensions = bool(data.populated_extensions)
     for field in data.fields:
@@ -194,6 +192,10 @@ def import_prefab(path):
                 if entry.number == 1 and entry.wire == 2:
                     position = wire.get(wire.parse(entry.value),2)
                     if position is not None:io_positions.add(tuple(round(v,3) for v in wire.vector(position)))
+    if replace:
+        new_prefab()
+    cursor = bpy.context.scene.cursor.location.copy()
+    collection = bpy.data.collections.get('Prefabs') or scene.new_collection('Prefabs')
     created = []
     root = None
     try:
@@ -201,15 +203,12 @@ def import_prefab(path):
             obj = scene.root_object(fields, collection)
             obj.location += cursor
             obj['ruster_prefab_index'] = index
-            obj['ruster_has_io'] = tuple(round(v,3) for v in prefab_transform(fields)[0]) in io_positions
+            obj['ruster_has_io'] = bool(io_positions) and tuple(round(v,3) for v in prefab_transform(fields)[0]) in io_positions
             obj['ruster_linked_extensions'] = linked_extensions
             created.append(obj)
-        root = placement.group(created, path.stem)
-        # RustEdit's pivot is the file's origin, not the mean placement position.
-        matrices = [(obj, obj.matrix_world.copy()) for obj in created]
-        root.location = cursor
-        bpy.context.view_layer.update()
-        for obj, matrix in matrices:obj.matrix_world = matrix
+        # Establish RustEdit's file pivot while parenting, avoiding a second
+        # copy and reassignment of every placement's world matrix.
+        root = placement.group(created, path.stem, origin=cursor)
         bpy.context.view_layer.update()
         for obj in created:
             matrix = obj.matrix_world.copy();matrix.translation -= cursor

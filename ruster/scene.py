@@ -65,8 +65,11 @@ def clear_scene():
         # context. New/Open still acts on the actual view-layer edit object.
         with bpy.context.temp_override(object=active, active_object=active):
             bpy.ops.object.mode_set(mode='OBJECT')
-    for obj in list(bpy.context.scene.objects):
-        bpy.data.objects.remove(obj, do_unlink=True)
+    # Unlink all placements in a single pass through Blender's ID database.
+    # Only current scene members belong here, never their instanced models.
+    objects = list(bpy.context.scene.objects)
+    if objects:
+        bpy.data.batch_remove(ids=objects)
     for collection in list(bpy.data.collections):
         if collection.users == 0 or collection.name in {'Collection', 'Terrain', 'Prefabs', 'Paths', 'Build'}:
             bpy.data.collections.remove(collection)
