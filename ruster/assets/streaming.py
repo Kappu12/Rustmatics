@@ -7,6 +7,7 @@ one decompressed block per bundle; meshes/textures are never decoded by indexing
 from bisect import bisect_right
 from contextlib import contextmanager
 import io
+import struct
 
 MAX_BLOCK = 16 * 1024 * 1024
 MAX_READ = 32 * 1024 * 1024
@@ -14,7 +15,7 @@ MAX_DIRECTORY = 16 * 1024 * 1024
 
 
 class BlockStream(io.RawIOBase):
-    def __init__(self, reader, blocks, decompress, data_end):
+    def __init__(self, reader, blocks, decompress, data_end, *, directory_only=False):
         self.reader, self.decompress = reader, decompress
         self.blocks, self.starts = [], []
         self.position = self.length = 0
@@ -28,8 +29,9 @@ class BlockStream(io.RawIOBase):
                 raise ValueError('UnityFS block exceeds the 16 MiB streaming limit')
             if offset + packed_size > data_end:
                 raise ValueError('UnityFS block extends beyond bundle data')
-            self.starts.append(self.length)
-            self.blocks.append((offset, packed_size, raw_size, flags))
+            if not directory_only:
+                self.starts.append(self.length)
+                self.blocks.append((offset, packed_size, raw_size, flags))
             offset += packed_size
             self.length += raw_size
 
@@ -64,14 +66,13 @@ class BlockStream(io.RawIOBase):
                 parts.append(chunk);self.position+=count;size-=count
                 continue
             if index != self.cached_index:
+                self.cached_index = -1  # A failed decode must invalidate the old block too.
                 self.cached = b''  # Release the previous block before allocating another.
-                offset, packed, raw, flags = self.blocks[index]
                 self.reader.Position = offset
                 self.cached = self.decompress(self.reader.read_bytes(packed), raw, flags, index)
                 if len(self.cached) != raw:
                     raise ValueError('UnityFS decompressed block length mismatch')
                 self.cached_index = index
-            inside = self.position - self.starts[index]
             count = min(size, len(self.cached) - inside)
             parts.append(self.cached[inside:inside + count])
             self.position += count
@@ -79,6 +80,7 @@ class BlockStream(io.RawIOBase):
         return b''.join(parts)
 
     def close(self):
+        if self.closed:return
         self.cached = b''
         self.reader.dispose()
         super().close()
@@ -126,7 +128,7 @@ class BufferedSlice(io.BufferedReader):
 
 
 @contextmanager
-def streamed_bundles(node_filter=None,skip_containers=False):
+def streamed_bundles(node_filter=None,skip_containers=False,*,directory_only=False):
     import UnityPy
     from UnityPy.enums import ArchiveFlags, ArchiveFlagsOld
     from UnityPy.files import BundleFile, SerializedFile
@@ -196,7 +198,10 @@ def streamed_bundles(node_filter=None,skip_containers=False):
         count = info.read_int()
         if count < 0 or count > (raw - info.Position) // 10:
             raise ValueError('Invalid UnityFS block count')
-        blocks = [(info.read_u_int(), info.read_u_int(), info.read_u_short()) for _ in range(count)]
+        # Feed packed entries directly to the validating block reader. A
+        # directory probe needs no second copy or seek index for data blocks.
+        blocks = struct.iter_unpack('>IIH',memoryview(directory)[info.Position:info.Position+count*10])
+        info.Position += count*10
         count = info.read_int()
         if count < 0 or count > (raw - info.Position) // 21:
             raise ValueError('Invalid UnityFS file count')
@@ -205,12 +210,22 @@ def streamed_bundles(node_filter=None,skip_containers=False):
                  flags=info.read_u_int(), path=info.read_string_to_null()) for _ in range(count)]
         if at_end:reader.Position = start
         if not old_flags and flags & 0x200:reader.align_stream(16)
-        stream = BlockStream(reader, blocks, bundle.decompress_data, reader.Length - packed if at_end else reader.Length)
-        streams.append(stream)
-        if blocks:bundle._block_info_flags = blocks[0][2]
+        stream = BlockStream(reader, blocks, bundle.decompress_data,
+                             reader.Length - packed if at_end else reader.Length,directory_only=directory_only)
+        if not directory_only:streams.append(stream)
+        if stream.blocks:bundle._block_info_flags = stream.blocks[0][3]
         return nodes, stream
 
     def read_files(bundle, stream, nodes):
+        if directory_only:
+            # Dependency discovery consumes only these keys. Do not retain
+            # handles or lazy readers for every bundle visited during a miss.
+            with stream:
+                for node in nodes:
+                    if node.offset<0 or node.size<0 or node.offset+node.size>stream.length:
+                        raise ValueError('UnityFS directory entry extends beyond bundle data')
+                    bundle.files[node.path]=None
+            return
         for node in nodes:
             source=SliceStream(stream,node.offset,node.size)
             eager=node_filter is None or node_filter(node.path)

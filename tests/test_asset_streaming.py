@@ -82,6 +82,29 @@ def test_slice_crosses_blocks_and_clamps_eof():
     with pytest.raises(ValueError):SliceStream(stream, 2, 20)
 
 
+def test_bad_block_cannot_leave_previous_index_pointing_at_empty_cache():
+    from UnityPy.streams import EndianBinaryReader
+    reader=EndianBinaryReader(b'abcxyz')
+    stream=BlockStream(reader,[(3,3,2),(3,3,2)],lambda data,*args: b'' if data==b'xyz' else data,6)
+    assert stream.read(3)==b'abc'
+    with pytest.raises(ValueError,match='length mismatch'):stream.read(3)
+    assert stream.cached_index==-1
+    stream.seek(0)
+    assert stream.read(3)==b'abc'
+
+
+@pytest.mark.parametrize('at_end',[False,True])
+def test_dependency_probe_keeps_names_and_releases_bundle_immediately(tmp_path,at_end,monkeypatch):
+    path=tmp_path/'directory.bundle'
+    bundle(path,at_end,count=512,node=b'CAB-lookup')
+    monkeypatch.setattr(BlockStream,'read',lambda *args: pytest.fail('Probe read bundle contents'))
+    with streamed_bundles(directory_only=True) as UnityPy:
+        env=UnityPy.load(str(path))
+        assert next(iter(env.files.values())).files=={'CAB-lookup':None}
+        assert not env.cabs
+        path.unlink()
+
+
 def test_buffered_metadata_reads_still_reject_read_all_above_limit():
     class Source:
         length=MAX_READ+100
