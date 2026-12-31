@@ -10,6 +10,7 @@ from .wire import FormatError
 SCHEMA = 1
 MAX_MEMBER = 1024 * 1024 * 1024
 MAX_TOTAL = 2 * MAX_MEMBER
+CHUNK_SIZE = 512 * 1024
 COMPRESSED_BLEND_HEADERS = (b'\x28\xb5\x2f\xfd', b'\x1f\x8b')  # Zstandard, gzip
 
 
@@ -33,6 +34,24 @@ def atomic_write(path, data, *, overwrite=True):
             os.unlink(temp)
 
 
+def _copy_member(source, target, *, scene=False):
+    """Hash exactly the bytes written, keeping only a bounded chunk in memory."""
+    digest = hashlib.sha256()
+    size = 0
+    header = b''
+    while chunk := source.read(CHUNK_SIZE):
+        if not size:
+            header = chunk[:7]
+        size += len(chunk)
+        if size > MAX_MEMBER:
+            raise FormatError('Project member exceeds the size limit')
+        digest.update(chunk)
+        target.write(chunk)
+    if scene and not header.startswith((b'BLENDER', *COMPRESSED_BLEND_HEADERS)):
+        raise FormatError('Invalid Blender scene')
+    return digest.hexdigest()
+
+
 def save(path, blend_path, mode, source_map=None, title='Untitled'):
     if mode not in ('BLENDER', 'MAP', 'PREFAB'):
         raise FormatError('Invalid project mode')
@@ -44,28 +63,23 @@ def save(path, blend_path, mode, source_map=None, title='Untitled'):
     from ruster import __version__
     manifest = {'format': 'ruster', 'schema': SCHEMA, 'app_version': __version__,
                 'title': title, 'mode': mode, 'files': {}}
-    compressed_scene = False
-    for name, file in files.items():
+    for file in files.values():
         if file.stat().st_size > MAX_MEMBER:
             raise FormatError('Project member exceeds the size limit')
-        with file.open('rb') as stream:
-            if name == 'scene.blend':
-                compressed_scene = stream.peek(4).startswith(COMPRESSED_BLEND_HEADERS)
-            manifest['files'][name] = hashlib.file_digest(stream, 'sha256').hexdigest()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
     os.close(fd)
     try:
         with zipfile.ZipFile(temp, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
-            archive.writestr('manifest.json', json.dumps(manifest, indent=2))
             for name, file in files.items():
-                # Blender has already compressed the scene. Deflating large
-                # packed libraries again stalls the editor during recovery.
-                if name == 'scene.blend' and compressed_scene:
-                    archive.write(file, name, compress_type=zipfile.ZIP_STORED)
-                else:
-                    archive.write(file, name)
+                with file.open('rb') as source:
+                    # A ZipInfo defaults to STORED. Other members inherit the
+                    # archive's compression, including older uncompressed scenes.
+                    packed = name == 'scene.blend' and source.peek(4).startswith(COMPRESSED_BLEND_HEADERS)
+                    with archive.open(zipfile.ZipInfo(name) if packed else name, 'w') as target:
+                        manifest['files'][name] = _copy_member(source, target)
+            archive.writestr('manifest.json', json.dumps(manifest, indent=2))
         os.replace(temp, path)
     finally:
         if os.path.exists(temp):
@@ -73,7 +87,7 @@ def save(path, blend_path, mode, source_map=None, title='Untitled'):
 
 
 def unpack(path, destination):
-    """Validate the whole project before writing anything to its private cache."""
+    """Stream to private staging files and verify every member before publication."""
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         allowed = {'manifest.json', 'scene.blend', 'source.map'}
@@ -94,14 +108,16 @@ def unpack(path, destination):
         expected = set(names) - {'manifest.json'}
         if set(hashes) != expected or (manifest['mode'] == 'MAP' and 'source.map' not in expected):
             raise FormatError('Project file list does not match its manifest')
-        content = {name: archive.read(name) for name in expected}
-        for name, data in content.items():
-            if hashlib.sha256(data).hexdigest() != hashes[name]:
-                raise FormatError(f'Project integrity check failed: {name}')
-        if not content['scene.blend'].startswith((b'BLENDER', *COMPRESSED_BLEND_HEADERS)):
-            raise FormatError('Invalid Blender scene')
-    destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
-    for name, data in content.items():
-        atomic_write(destination / name, data)
+        destination = Path(destination)
+        parent = destination if destination.is_dir() else destination.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.ruster-open-', dir=parent) as staging:
+            for name in sorted(expected):
+                with archive.open(name) as source, (Path(staging) / name).open('wb') as target:
+                    digest = _copy_member(source, target, scene=name == 'scene.blend')
+                if digest != hashes[name]:
+                    raise FormatError(f'Project integrity check failed: {name}')
+            destination.mkdir(exist_ok=True)
+            for name in expected:
+                os.replace(Path(staging) / name, destination / name)
     return manifest

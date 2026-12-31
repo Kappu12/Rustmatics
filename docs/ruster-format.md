@@ -28,8 +28,11 @@ Rust IDs are stored as decimal strings because Blender integer custom properties
 cannot represent every uint32 prefab ID as a positive signed 32-bit integer.
 
 The archive is built beside the target and atomically replaces the saved project.
-Opening validates the manifest, supported schema, exact file list, duplicate
-members, size limits and SHA256s before writing files to a private session cache.
+Saving hashes each payload as it streams into the archive and writes the manifest
+last. Opening checks the manifest, schema, exact file list, duplicate members
+and size limits, then streams the payloads to private staging files in 512 KiB
+chunks. Both hashes and the scene header must pass before any file is published
+to the session cache.
 No arbitrary ZIP paths are extracted. Embedded scene Python is not auto-executed.
 SHA256s detect accidental corruption, not authenticity of untrusted projects.
 

@@ -117,6 +117,37 @@ def test_project_integrity_failure_writes_nothing(tmp_path):
     assert not (tmp_path/'opened').exists()
 
 
+def test_project_streams_large_members_and_checks_late_failure(tmp_path, monkeypatch):
+    scene = tmp_path/'input.blend'
+    source = tmp_path/'input.map'
+    scene.write_bytes(b'BLENDER' + b'x' * (3 * project.CHUNK_SIZE))
+    source.write_bytes(b'y' * (2 * project.CHUNK_SIZE))
+    path = tmp_path/'large.ruster'
+    project.save(path, scene, 'MAP', source)
+    original = zipfile.ZipExtFile.read
+    reads = []
+    def bounded_read(stream, size=-1):
+        if stream.name != 'manifest.json':
+            assert 0 < size <= project.CHUNK_SIZE
+            reads.append(stream.name)
+        return original(stream, size)
+    monkeypatch.setattr(zipfile.ZipExtFile, 'read', bounded_read)
+    opened = tmp_path/'opened'
+    manifest = project.unpack(path, opened)
+    assert reads.count('scene.blend') >= 4 and reads.count('source.map') >= 2
+    assert (opened/'scene.blend').read_bytes() == scene.read_bytes()
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr('manifest.json', json.dumps(manifest))
+        archive.write(scene, 'scene.blend')
+        archive.writestr('source.map', b'corrupt')
+    (opened/'scene.blend').write_bytes(b'previous')
+    with pytest.raises(wire.FormatError, match='integrity.*source.map'):
+        project.unpack(path, opened)
+    assert (opened/'scene.blend').read_bytes() == b'previous'
+    assert (opened/'source.map').read_bytes() == source.read_bytes()
+    assert sorted(p.name for p in opened.iterdir()) == ['scene.blend', 'source.map']
+
+
 def test_settings_require_a_real_install_layout(tmp_path,monkeypatch):
     monkeypatch.setenv('RUSTER_USER_DIR',str(tmp_path/'user'))
     with pytest.raises(wire.FormatError):
