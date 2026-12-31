@@ -7,6 +7,16 @@ from ruster.assets.streaming import streamed_bundles
 from ruster.assets.serialized import ObjectTable
 
 
+def test_large_table_uses_bounded_reads_and_rejects_short_last_chunk():
+    from ruster.assets.serialized import _read_table
+    data=bytes(range(256))*8193
+    reader=EndianBinaryReader(data)
+    value=_read_table(reader,len(data))
+    assert value==data and value.readonly
+    with pytest.raises(ValueError,match='Truncated'):
+        _read_table(EndianBinaryReader(data),len(data)+1)
+
+
 def serialized_fixture():
     meta=bytearray(b'2022.3.1f1\0'+struct.pack('<i?i',19,False,1))
     meta+=struct.pack('<i?h',43,False,-1)+bytes(16)  # Mesh type, no embedded type tree.

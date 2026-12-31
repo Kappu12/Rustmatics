@@ -50,6 +50,22 @@ class ObjectTable(Mapping):
         return (self._object(int(index)) for index in np.flatnonzero(np.isin(self.rows['type'],types)))
 
 
+def _read_table(reader,length):
+    """Keep only one complete object table, even above the stream read limit."""
+    chunk_size=1024*1024
+    if length<=chunk_size:
+        data=reader.read_bytes(length)
+        if len(data)!=length:raise ValueError('Truncated serialized object table')
+        return data
+    data=memoryview(bytearray(length))
+    for start in range(0,length,chunk_size):
+        target=data[start:start+chunk_size]
+        chunk=reader.read_bytes(len(target))
+        if len(chunk)!=len(target):raise ValueError('Truncated serialized object table')
+        target[:]=chunk
+    return data.toreadonly()
+
+
 def parse(file,reader,parent,name,original,kwargs):
     """Unity serialized version 22; other formats retain the pinned parser."""
     from UnityPy import config
@@ -79,13 +95,7 @@ def parse(file,reader,parent,name,original,kwargs):
     file.big_id_enabled=0
     count=reader.read_int();reader.align_stream()
     if not 0<=count<=2000000:raise ValueError('Invalid serialized object count')
-    length=count*24
-    parts=[]
-    while length:
-        size=min(length,16*1024*1024);parts.append(reader.read_bytes(size));length-=size
-    data=b''.join(parts)
-    if len(data)!=count*24:raise ValueError('Truncated serialized object table')
-    file.objects=ObjectTable(file,data,count)
+    file.objects=ObjectTable(file,_read_table(reader,count*24),count)
     scripts=reader.read_int()
     if not 0<=scripts<=2000000:raise ValueError('Invalid script count')
     file.script_types=[LocalSerializedObjectIdentifier(header,reader) for _ in range(scripts)]
