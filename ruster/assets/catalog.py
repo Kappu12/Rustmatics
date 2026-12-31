@@ -117,12 +117,30 @@ def categories(cache):
     return sorted(counts.items())
 
 
+def find_many(cache, uids):
+    """Look up a batch in one snapshot, omitting IDs absent from the catalog."""
+    ids = list(dict.fromkeys(uids))
+    if not ids or not (Path(cache)/'catalog.sqlite3').exists():
+        return {}
+    result = {}
+    with closing(read_connection(cache)) as db:
+        db.execute('BEGIN')
+        # Stay below SQLite's historical 999-variable limit. Prefer an
+        # available exact-case path, then resolve other variants consistently.
+        for start in range(0, len(ids), 512):
+            batch = ids[start:start+512]
+            placeholders = ','.join('?' for _ in batch)
+            for uid, path, bundle, file, path_id in db.execute(f"""
+                SELECT n.uid, n.path, a.bundle, a.file, a.path_id FROM names n
+                LEFT JOIN assets a ON a.path=n.path COLLATE NOCASE
+                WHERE n.uid IN ({placeholders})
+                ORDER BY n.uid, a.bundle IS NOT NULL DESC, (a.path=n.path) DESC, a.path""", batch):
+                result.setdefault(uid, (path, bundle, file, path_id))
+    return result
+
+
 def find(cache, uid):
-    if not (Path(cache)/'catalog.sqlite3').exists():return None
-    with closing(sqlite3.connect((Path(cache)/'catalog.sqlite3').resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
-        return db.execute('''SELECT n.path, a.bundle, a.file, a.path_id FROM names n
-            LEFT JOIN assets a ON a.path=n.path COLLATE NOCASE WHERE n.uid=?
-            ORDER BY a.bundle IS NOT NULL DESC,(a.path=n.path) DESC,a.path LIMIT 1''', (uid,)).fetchone()
+    return next(iter(find_many(cache, (uid,)).values()), None)
 
 
 def parse_lookup(text):

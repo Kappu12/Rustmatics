@@ -83,3 +83,24 @@ def test_helpers_are_opt_in_for_composition_but_explicit_categories_show_them(tm
     assert catalog.page(tmp_path,include_helpers=False)['total']==2
     assert len(catalog.search(tmp_path))==5
     assert catalog.search(tmp_path,category='@EFFECTS',include_helpers=False)[0][0]==3
+
+
+def test_batch_lookup_shares_snapshot_prefers_available_case_and_skips_missing(tmp_path, monkeypatch):
+    populated(tmp_path)
+    with closing(catalog.connect(tmp_path)) as db, db:
+        db.execute('INSERT INTO assets VALUES(?,?,?,?)', ('ASSETS/PREFABS/ROCKS/A.PREFAB','variant','file',99))
+        db.execute('DELETE FROM assets WHERE path=?', ('assets/prefabs/rocks_big/b.prefab',))
+        db.executemany('INSERT INTO names VALUES(?,?)', ((i, f'{i}.prefab') for i in range(5, 1100)))
+    connections = []
+    original = catalog.read_connection
+    def counted(cache):
+        connections.append(cache)
+        return original(cache)
+    monkeypatch.setattr(catalog, 'read_connection', counted)
+    assert catalog.find_many(tmp_path, []) == {}
+    batch = catalog.find_many(tmp_path, iter([1, 1, 2, *range(1101)]))
+    assert connections == [tmp_path]
+    assert set(batch) == set(range(1, 1100))
+    assert batch[1] == ('assets/prefabs/rocks/a.prefab','bundle','file',1)
+    assert batch[2] == ('assets/prefabs/rocks_big/b.prefab',None,None,None)
+    assert batch[1099] == catalog.find(tmp_path, 1099)
